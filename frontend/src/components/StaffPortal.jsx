@@ -134,7 +134,23 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
   const [execSearch, setExecSearch] = useState('');
   const [execWardFilter, setExecWardFilter] = useState('All');
   const [directoryLoading, setDirectoryLoading] = useState(false);
-  const [adminTaskTab, setAdminTaskTab] = useState('all'); // 'all' | 'executives' | 'users' | 'lockouts'
+  const [adminTaskTab, setAdminTaskTab] = useState('all'); // 'all' | 'executives' | 'admins' | 'users' | 'lockouts'
+
+  // Super Admin: Admins Management State
+  const [admins, setAdmins] = useState([]);
+  const [adminsLoading, setAdminsLoading] = useState(false);
+  const [adminSearch, setAdminSearch] = useState('');
+  const [showAdminProvisionForm, setShowAdminProvisionForm] = useState(true);
+  const [formAdminName, setFormAdminName] = useState('');
+  const [formAdminEmail, setFormAdminEmail] = useState('');
+  const [formAdminPhone, setFormAdminPhone] = useState('');
+  const [formAdminDesignation, setFormAdminDesignation] = useState('Super Administrator');
+  const [adminProvisionLoading, setAdminProvisionLoading] = useState(false);
+  const [adminProvisionSuccess, setAdminProvisionSuccess] = useState(null);
+  const [adminProvisionError, setAdminProvisionError] = useState(null);
+  const [revokingAdminUid, setRevokingAdminUid] = useState(null);
+  const [resendingAdminUid, setResendingAdminUid] = useState(null);
+  const [adminActionFeedback, setAdminActionFeedback] = useState(null);
   const [systemUsers, setSystemUsers] = useState([]);
   const [usersLoading, setUsersLoading] = useState(false);
   const [userSearch, setUserSearch] = useState('');
@@ -568,6 +584,159 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     }
   };
 
+  // Super Admin: Load Admins Directory
+  const fetchAdmins = async () => {
+    try {
+      if (!currentUser) return;
+      setAdminsLoading(true);
+      const token = await currentUser.getIdToken();
+      const res = await fetch(`${API_BASE}/api/admin/admins`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.admins) {
+          setAdmins(data.admins);
+        }
+      }
+    } catch (err) {
+      console.warn('API admins fetch fallback:', err.message);
+    } finally {
+      setAdminsLoading(false);
+    }
+  };
+
+  // Super Admin: Provision New Administrator
+  const handleProvisionAdmin = async (e) => {
+    e.preventDefault();
+    setAdminProvisionLoading(true);
+    setAdminProvisionError(null);
+    setAdminProvisionSuccess(null);
+
+    try {
+      if (!formAdminEmail || !formAdminName) {
+        throw new Error('Please fill in all required fields.');
+      }
+
+      const token = await currentUser.getIdToken();
+      const res = await fetch(`${API_BASE}/api/admin/provision-admin`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          fullName: formAdminName.trim(),
+          email: formAdminEmail.trim().toLowerCase(),
+          phone: formAdminPhone.trim() || undefined,
+          designation: formAdminDesignation.trim() || 'Super Administrator',
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to provision administrator.');
+      }
+
+      setAdminProvisionSuccess({
+        fullName: formAdminName,
+        email: formAdminEmail,
+        designation: formAdminDesignation,
+        tempPassword: data.admin?.tempPassword,
+        emailSent: data.admin?.emailSent,
+      });
+
+      // Clear input fields
+      setFormAdminName('');
+      setFormAdminEmail('');
+      setFormAdminPhone('');
+      setFormAdminDesignation('Super Administrator');
+
+      // Refresh directories
+      fetchAdmins();
+      fetchSystemUsers();
+    } catch (err) {
+      setAdminProvisionError(err.message || 'Error occurred while provisioning administrator.');
+    } finally {
+      setAdminProvisionLoading(false);
+    }
+  };
+
+  // Super Admin: Resend Admin Credentials
+  const handleResendAdminCredentials = async (adminItem) => {
+    if (!adminItem?.uid) return;
+    setResendingAdminUid(adminItem.uid);
+    setAdminActionFeedback(null);
+    try {
+      const token = await currentUser.getIdToken();
+      const res = await fetch(`${API_BASE}/api/admin/admins/${adminItem.uid}/resend`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to resend administrator credentials.');
+      }
+      setAdminActionFeedback({
+        type: 'success',
+        message: `Credentials re-dispatched to ${adminItem.email}${data.tempPassword ? ` (Temp: ${data.tempPassword})` : ''}`,
+      });
+    } catch (err) {
+      setAdminActionFeedback({
+        type: 'error',
+        message: err.message || 'Error resending credentials.',
+      });
+    } finally {
+      setResendingAdminUid(null);
+    }
+  };
+
+  // Super Admin: Revoke Administrator
+  const handleRevokeAdmin = async (adminItem) => {
+    if (!adminItem?.uid) return;
+    if (adminItem.email?.toLowerCase() === currentUser?.email?.toLowerCase()) {
+      setAdminActionFeedback({
+        type: 'error',
+        message: 'Security Guard: You cannot revoke your own administrative account.',
+      });
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `Are you sure you want to revoke administrative access for ${adminItem.fullName || adminItem.email}? This will delete their administrator credentials and access immediately.`
+    );
+    if (!confirmed) return;
+
+    setRevokingAdminUid(adminItem.uid);
+    setAdminActionFeedback(null);
+
+    try {
+      const token = await currentUser.getIdToken();
+      const res = await fetch(`${API_BASE}/api/admin/admins/${adminItem.uid}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to revoke administrator.');
+      }
+      setAdminActionFeedback({
+        type: 'success',
+        message: `Administrative access revoked for ${adminItem.fullName || adminItem.email}.`,
+      });
+      setAdmins((prev) => prev.filter((a) => a.uid !== adminItem.uid));
+      fetchAdmins();
+      fetchSystemUsers();
+    } catch (err) {
+      setAdminActionFeedback({
+        type: 'error',
+        message: err.message || 'Error revoking administrator.',
+      });
+    } finally {
+      setRevokingAdminUid(null);
+    }
+  };
+
   // Super Admin: Load All System Users Directory
   const fetchSystemUsers = async () => {
     try {
@@ -631,6 +800,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     // Initial fetch via REST
     fetchExecutivesViaRest();
     fetchSystemUsers();
+    fetchAdmins();
 
     // Setup real-time listener on Firestore users collection
     let unsubSnapshot = null;
@@ -838,6 +1008,18 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
   }, [executives]);
 
   // Filtered System Users for Users Tab
+  // Filtered Admins for Search
+  const filteredAdmins = useMemo(() => {
+    return admins.filter((a) => {
+      const q = adminSearch.toLowerCase().trim();
+      if (!q) return true;
+      const name = (a.fullName || a.displayName || '').toLowerCase();
+      const email = (a.email || '').toLowerCase();
+      const designation = (a.designation || '').toLowerCase();
+      return name.includes(q) || email.includes(q) || designation.includes(q);
+    });
+  }, [admins, adminSearch]);
+
   const filteredUsers = useMemo(() => {
     return systemUsers.filter((u) => {
       // Role / Post filter
@@ -1867,6 +2049,26 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
               <button
                 type="button"
                 role="tab"
+                aria-selected={adminTaskTab === 'admins'}
+                onClick={() => setAdminTaskTab('admins')}
+                className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full font-medium transition-colors cursor-pointer ${
+                  adminTaskTab === 'admins'
+                    ? 'bg-[#1d1d1f] text-white shadow-sm'
+                    : 'text-[#7a7a7a] hover:text-[#1d1d1f]'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-[#8b5cf6]" />
+                <span>Admins</span>
+                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono leading-none ${
+                  adminTaskTab === 'admins' ? 'bg-white/20 text-white' : 'bg-white text-[#7a7a7a] border border-[#e0e0e0]'
+                }`}>
+                  {admins.length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
                 aria-selected={adminTaskTab === 'users'}
                 onClick={() => setAdminTaskTab('users')}
                 className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full font-medium transition-colors cursor-pointer ${
@@ -2759,6 +2961,360 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                 )}
               </div>
             </section>
+            </div>
+          )}
+
+          {/* ADMINS VIEW: Provision Administrator & Administrators Directory */}
+          {adminTaskTab === 'admins' && (
+            <div className={showAdminProvisionForm ? "grid grid-cols-1 lg:grid-cols-12 gap-6 items-start" : "w-full"}>
+              {/* Column 1: Provision Administrator Form */}
+              {showAdminProvisionForm && (
+                <section className="lg:col-span-5 bg-white border border-[#e0e0e0] rounded-[18px] p-6 sm:p-7">
+                  <div className="flex items-center gap-3 mb-5">
+                    <div className="w-10 h-10 rounded-[12px] bg-[#f5f3ff] border border-[#ddd6fe] flex items-center justify-center text-[#6d28d9]">
+                      <ShieldCheck className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h2 className="text-lg font-semibold text-[#1d1d1f] tracking-tight">
+                        Provision Administrator
+                      </h2>
+                      <p className="text-xs text-[#7a7a7a]">
+                        Issue credentials & onboard central municipal authority
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Success Alert */}
+                  {adminProvisionSuccess && (
+                    <div className="mb-5 p-4 bg-[#eefaf3] border border-[#cfeedd] rounded-[14px] text-xs text-[#156947] space-y-2">
+                      <div className="flex items-center gap-2 font-semibold">
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>Administrator Successfully Provisioned!</span>
+                      </div>
+                      <p className="text-[#333333]">
+                        <strong>Name:</strong> {adminProvisionSuccess.fullName}
+                      </p>
+                      <p className="text-[#333333]">
+                        <strong>Designation:</strong> {adminProvisionSuccess.designation}
+                      </p>
+                      <p className="text-[#333333]">
+                        <strong>Login Email:</strong> {adminProvisionSuccess.email}
+                      </p>
+                      {adminProvisionSuccess.tempPassword && (
+                        <div className="p-2.5 bg-white border border-[#cfeedd] rounded-[9px] flex items-center justify-between">
+                          <span className="font-mono font-bold text-xs text-[#1e3a8a]">
+                            Temp Password: {adminProvisionSuccess.tempPassword}
+                          </span>
+                        </div>
+                      )}
+                      <p className="text-[11px] text-[#156947]">
+                        {adminProvisionSuccess.emailSent
+                          ? `Official credentials email dispatched to ${adminProvisionSuccess.email}.`
+                          : `Account created in Firebase Auth system.`}
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Error Alert */}
+                  {adminProvisionError && (
+                    <div className="mb-5 p-4 bg-[#fff5f5] border border-[#ffd6d6] rounded-[14px] text-xs text-[#c4232d] flex items-start gap-2.5">
+                      <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                      <div className="space-y-1">
+                        <p className="font-semibold">Provisioning Failed</p>
+                        <p className="text-[#333333]">{adminProvisionError}</p>
+                      </div>
+                    </div>
+                  )}
+
+                  <form onSubmit={handleProvisionAdmin} className="space-y-4">
+                    {/* Full Name */}
+                    <div>
+                      <label className="block text-xs font-semibold text-[#333333] mb-1.5">
+                        Administrator Full Name *
+                      </label>
+                      <div className="relative">
+                        <User className="w-4 h-4 text-[#7a7a7a] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          required
+                          placeholder="e.g. Ram Bahadur Thapa"
+                          value={formAdminName}
+                          onChange={(e) => setFormAdminName(e.target.value)}
+                          className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] pl-10 pr-3 py-2.5 text-sm text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3] focus:border-transparent transition-all"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Email Address */}
+                    <div>
+                      <label className="block text-xs font-semibold text-[#333333] mb-1.5">
+                        Official Administrator Email *
+                      </label>
+                      <div className="relative">
+                        <Mail className="w-4 h-4 text-[#7a7a7a] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="email"
+                          required
+                          placeholder="admin.name@biratnagar.gov.np"
+                          value={formAdminEmail}
+                          onChange={(e) => setFormAdminEmail(e.target.value)}
+                          className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] pl-10 pr-3 py-2.5 text-sm text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3] focus:border-transparent transition-all"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Phone Number */}
+                    <div>
+                      <label className="block text-xs font-semibold text-[#333333] mb-1.5">
+                        Civic Contact Phone (Optional)
+                      </label>
+                      <div className="relative">
+                        <Phone className="w-4 h-4 text-[#7a7a7a] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="tel"
+                          placeholder="98XXXXXXXX"
+                          value={formAdminPhone}
+                          onChange={(e) => setFormAdminPhone(e.target.value)}
+                          className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] pl-10 pr-3 py-2.5 text-sm text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3] focus:border-transparent transition-all"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Designation / Post */}
+                    <div>
+                      <label className="block text-xs font-semibold text-[#333333] mb-1.5">
+                        Administrative Designation
+                      </label>
+                      <div className="relative">
+                        <Briefcase className="w-4 h-4 text-[#7a7a7a] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          placeholder="Super Administrator, IT Systems Lead, etc."
+                          value={formAdminDesignation}
+                          onChange={(e) => setFormAdminDesignation(e.target.value)}
+                          className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] pl-10 pr-3 py-2.5 text-sm text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3] focus:border-transparent transition-all"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Notice */}
+                    <div className="p-3 bg-[#f5f3ff] border border-[#ddd6fe] rounded-[11px] text-xs text-[#5b21b6] leading-relaxed">
+                      <strong>Central Authority Grant:</strong> Provisioning a Super Administrator provides unrestricted access across all 19 wards, grievance resolution, contractor records, and system maintenance.
+                    </div>
+
+                    {/* Submit Button */}
+                    <button
+                      type="submit"
+                      disabled={adminProvisionLoading}
+                      className="w-full inline-flex items-center justify-center gap-2 py-3 px-5 rounded-full text-xs font-semibold text-white bg-[#6d28d9] hover:bg-[#5b21b6] transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[#6d28d9] disabled:opacity-50 cursor-pointer shadow-sm"
+                    >
+                      {adminProvisionLoading ? (
+                        <>
+                          <RefreshCw className="w-4 h-4 animate-spin" />
+                          <span>Provisioning Administrator...</span>
+                        </>
+                      ) : (
+                        <>
+                          <UserPlus className="w-4 h-4" />
+                          <span>Provision Administrator</span>
+                        </>
+                      )}
+                    </button>
+                  </form>
+                </section>
+              )}
+
+              {/* Column 2: Administrators Directory & Roster */}
+              <section className={showAdminProvisionForm ? "lg:col-span-7 bg-white border border-[#e0e0e0] rounded-[18px] p-6 sm:p-7 space-y-5" : "w-full bg-white border border-[#e0e0e0] rounded-[18px] p-6 sm:p-7 space-y-5"}>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-semibold text-[#1d1d1f] tracking-tight flex items-center gap-2">
+                      <span>Central Administrators</span>
+                      <span className="px-2 py-0.5 rounded-full text-xs font-mono font-bold bg-[#f5f3ff] text-[#6d28d9] border border-[#ddd6fe]">
+                        {admins.length}
+                      </span>
+                    </h2>
+                    <p className="text-xs text-[#7a7a7a]">
+                      Roster of municipal accounts with central super administrative authorization
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => setShowAdminProvisionForm(!showAdminProvisionForm)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium text-[#1d1d1f] bg-[#f5f5f7] hover:bg-[#e8e8ed] border border-[#e0e0e0] transition-colors cursor-pointer"
+                    >
+                      <UserPlus className="w-3.5 h-3.5 text-[#6d28d9]" />
+                      <span>{showAdminProvisionForm ? 'Hide Form' : 'Add Admin'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={fetchAdmins}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium text-[#1d1d1f] bg-white hover:bg-[#f5f5f7] border border-[#e0e0e0] transition-colors cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${adminsLoading ? 'animate-spin' : ''}`} />
+                      <span>Sync</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Action Feedback */}
+                {adminActionFeedback && (
+                  <div
+                    className={`p-3.5 rounded-[12px] text-xs flex items-center justify-between gap-3 border ${
+                      adminActionFeedback.type === 'success'
+                        ? 'bg-[#eefaf3] border-[#cfeedd] text-[#156947]'
+                        : 'bg-[#fff5f5] border-[#ffd6d6] text-[#c4232d]'
+                    }`}
+                  >
+                    <span>{adminActionFeedback.message}</span>
+                    <button
+                      type="button"
+                      onClick={() => setAdminActionFeedback(null)}
+                      className="text-inherit opacity-70 hover:opacity-100"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {/* Search Bar */}
+                <div className="relative">
+                  <Search className="w-4 h-4 text-[#7a7a7a] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={adminSearch}
+                    onChange={(e) => setAdminSearch(e.target.value)}
+                    placeholder="Search administrator by name, email, or designation..."
+                    className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-full pl-10 pr-4 py-2 text-xs text-[#1d1d1f] placeholder:text-[#999999] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3] focus:border-transparent transition-all"
+                  />
+                </div>
+
+                {/* Admins Table */}
+                {filteredAdmins.length === 0 ? (
+                  <div className="text-center py-12 border border-dashed border-[#e0e0e0] rounded-[14px]">
+                    <ShieldCheck className="w-8 h-8 text-[#cccccc] mx-auto mb-2" />
+                    <p className="text-sm font-medium text-[#7a7a7a]">No administrators found</p>
+                    <p className="text-xs text-[#999999] mt-0.5">
+                      {adminSearch ? 'Try a different search term.' : 'Use the form to provision the first administrator.'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto rounded-[14px] border border-[#e0e0e0]">
+                    <table className="w-full text-left text-xs text-[#1d1d1f] border-collapse">
+                      <thead className="bg-[#fafafc] border-b border-[#e0e0e0] text-[#7a7a7a]">
+                        <tr>
+                          <th className="py-3 px-4 font-semibold">Administrator</th>
+                          <th className="py-3 px-4 font-semibold">Designation & Role</th>
+                          <th className="py-3 px-4 font-semibold hidden sm:table-cell">Contact</th>
+                          <th className="py-3 px-4 font-semibold text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#f0f0f2]">
+                        {filteredAdmins.map((adm) => {
+                          const isSelf = adm.email?.toLowerCase() === currentUser?.email?.toLowerCase();
+                          const initials = (adm.fullName || adm.displayName || adm.email || 'A')
+                            .split(' ')
+                            .map((p) => p[0])
+                            .slice(0, 2)
+                            .join('')
+                            .toUpperCase();
+
+                          return (
+                            <tr key={adm.uid || adm.email} className="hover:bg-[#fafafc] transition-colors">
+                              <td className="py-3.5 px-4">
+                                <div className="flex items-center gap-3">
+                                  <div className="w-8 h-8 rounded-full bg-[#f5f3ff] border border-[#ddd6fe] text-[#6d28d9] font-bold text-xs flex items-center justify-center flex-shrink-0">
+                                    {initials}
+                                  </div>
+                                  <div>
+                                    <div className="font-semibold text-[#1d1d1f] flex items-center gap-1.5">
+                                      <span>{adm.fullName || adm.displayName || 'Municipal Administrator'}</span>
+                                      {isSelf && (
+                                        <span className="px-1.5 py-0.2 rounded-full text-[10px] font-semibold bg-[#eefaf3] text-[#156947] border border-[#cfeedd]">
+                                          You
+                                        </span>
+                                      )}
+                                    </div>
+                                    <a
+                                      href={`mailto:${adm.email}`}
+                                      className="text-xs text-[#7a7a7a] hover:text-[#0066cc] transition-colors"
+                                    >
+                                      {adm.email}
+                                    </a>
+                                  </div>
+                                </div>
+                              </td>
+
+                              <td className="py-3.5 px-4">
+                                <div className="space-y-1">
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#f5f3ff] text-[#6d28d9] border border-[#ddd6fe]">
+                                    Super Admin
+                                  </span>
+                                  <div className="text-[11px] text-[#7a7a7a]">
+                                    {adm.designation || 'Central Governance'}
+                                  </div>
+                                </div>
+                              </td>
+
+                              <td className="py-3.5 px-4 hidden sm:table-cell">
+                                <div className="text-[11px] text-[#7a7a7a]">
+                                  {adm.phone ? (
+                                    <div className="flex items-center gap-1">
+                                      <Phone className="w-3 h-3 text-[#999999]" />
+                                      <span>{adm.phone}</span>
+                                    </div>
+                                  ) : (
+                                    <span className="text-[#999999]">Municipal Central</span>
+                                  )}
+                                </div>
+                              </td>
+
+                              <td className="py-3.5 px-4 text-right">
+                                <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleResetPassword(adm)}
+                                    disabled={resettingUserEmail === adm.email}
+                                    title="Send password reset link"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold text-[#1d1d1f] bg-[#f5f5f7] hover:bg-[#e8e8ed] border border-[#e0e0e0] transition-colors cursor-pointer"
+                                  >
+                                    <KeyRound className="w-3 h-3 text-[#7a7a7a]" />
+                                    <span>Reset</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => handleResendAdminCredentials(adm)}
+                                    disabled={resendingAdminUid === adm.uid}
+                                    title="Regenerate & email credentials"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold text-[#6d28d9] bg-[#f5f3ff] hover:bg-[#ede9fe] border border-[#ddd6fe] transition-colors cursor-pointer disabled:opacity-50"
+                                  >
+                                    <RefreshCw className={`w-3 h-3 ${resendingAdminUid === adm.uid ? 'animate-spin' : ''}`} />
+                                    <span>Resend</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRevokeAdmin(adm)}
+                                    disabled={revokingAdminUid === adm.uid || isSelf}
+                                    title={isSelf ? "Cannot revoke your own active account" : "Revoke administrator account"}
+                                    className="px-2.5 py-1 rounded-full text-[11px] font-semibold text-[#c4232d] hover:bg-[#fff5f5] border border-[#ffd6dc] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                  >
+                                    {revokingAdminUid === adm.uid ? 'Revoking...' : 'Revoke'}
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
             </div>
           )}
 

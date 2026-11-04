@@ -2,7 +2,7 @@ const express = require("express");
 const crypto = require("crypto");
 const { admin, adminAuth, adminDb } = require("../firebaseAdmin");
 const { verifyToken, requireSuperAdmin, requireWardExec } = require("../middleware/authMiddleware");
-const { sendWardExecCredentials, sendPasswordResetEmailService } = require("../services/emailService");
+const { sendWardExecCredentials, sendPasswordResetEmailService, sendAdminCredentials } = require("../services/emailService");
 const { generateTemporaryPassword } = require("../utils/passwordHelper");
 
 const router = express.Router();
@@ -599,6 +599,301 @@ router.post("/toggle-system-status", verifyToken, requireSuperAdmin, async (req,
     return res.status(500).json({
       error: "Failed to toggle system maintenance status.",
       details: error.message,
+    });
+  }
+});
+
+
+/**
+ * GET /api/admin/admins
+ * Super Admin only: lists all registered Super Administrators with profile and auth metadata.
+ */
+router.get("/admins", verifyToken, requireSuperAdmin, async (req, res) => {
+  try {
+    const snapshot = await adminDb.collection("users").where("role", "==", "SUPER_ADMIN").get();
+
+    let authUsersList = [];
+    try {
+      const listRes = await adminAuth.listUsers(1000);
+      authUsersList = listRes.users || [];
+    } catch (authErr) {
+      console.warn("[AdminRoutes] auth.listUsers warning:", authErr.message);
+    }
+
+    const adminsList = [];
+    const processedUids = new Set();
+
+    snapshot.forEach((doc) => {
+      const d = doc.data();
+      const authU = authUsersList.find(
+        (u) => u.uid === doc.id || (d.email && u.email && u.email.toLowerCase() === d.email.toLowerCase())
+      );
+      processedUids.add(doc.id);
+      if (authU) processedUids.add(authU.uid);
+
+      adminsList.push({
+        uid: doc.id,
+        ...d,
+        email: d.email || authU?.email || "",
+        fullName: d.fullName || d.displayName || authU?.displayName || "System Administrator",
+        designation: d.designation || "Super Administrator",
+        role: "SUPER_ADMIN",
+        creationTime: authU?.metadata?.creationTime || d.createdAt || null,
+        lastSignInTime: authU?.metadata?.lastSignInTime || d.lastLoginAt || null,
+        isActive: d.isActive !== false,
+      });
+    });
+
+    authUsersList.forEach((authU) => {
+      if (!processedUids.has(authU.uid)) {
+        const isSuperAdmin = authU.customClaims?.role === "SUPER_ADMIN" || authU.email?.toLowerCase().includes("admin");
+        if (isSuperAdmin) {
+          processedUids.add(authU.uid);
+          adminsList.push({
+            uid: authU.uid,
+            email: authU.email || "",
+            fullName: authU.displayName || authU.email?.split("@")[0] || "System Administrator",
+            designation: "Super Administrator",
+            role: "SUPER_ADMIN",
+            creationTime: authU.metadata?.creationTime || null,
+            lastSignInTime: authU.metadata?.lastSignInTime || null,
+            isActive: true,
+          });
+        }
+      }
+    });
+
+    adminsList.sort((a, b) => String(a.fullName || "").localeCompare(String(b.fullName || "")));
+    return res.json({ admins: adminsList });
+  } catch (error) {
+    console.error("[AdminRoutes] Error listing administrators:", error);
+    return res.status(500).json({
+      error: "Failed to retrieve administrators directory.",
+      details: error.message
+    });
+  }
+});
+
+/**
+ * POST /api/admin/provision-admin
+ * Super Admin only: provisions a new Super Administrator account.
+ */
+router.post("/provision-admin", verifyToken, requireSuperAdmin, async (req, res) => {
+  try {
+    const rawEmail = req.body.email;
+    const rawFullName = req.body.fullName || req.body.name;
+    const rawPhone = req.body.phone;
+    const rawDesignation = req.body.designation;
+
+    if (!rawEmail || typeof rawEmail !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail.trim())) {
+      return res.status(400).json({ error: "A valid email address is required." });
+    }
+
+    if (!rawFullName || typeof rawFullName !== "string" || !rawFullName.trim()) {
+      return res.status(400).json({ error: "Full name is required." });
+    }
+
+    const cleanEmail = rawEmail.trim().toLowerCase();
+    const cleanFullName = rawFullName.trim();
+    const cleanPhone = rawPhone ? String(rawPhone).trim() : null;
+    const cleanDesignation = (rawDesignation && typeof rawDesignation === "string" && rawDesignation.trim())
+      ? rawDesignation.trim()
+      : "Super Administrator";
+
+    // Generate secure temporary password
+    const tempPassword = generateTemporaryPassword(10);
+
+    // Create Firebase Auth user
+    let userRecord;
+    try {
+      userRecord = await adminAuth.createUser({
+        email: cleanEmail,
+        password: tempPassword,
+        displayName: cleanFullName
+      });
+    } catch (authError) {
+      if (authError.code === "auth/email-already-exists") {
+        return res.status(409).json({
+          error: `An account with email '${cleanEmail}' already exists in the system.`
+        });
+      }
+      throw authError;
+    }
+
+    // Set Custom Claims & Save Firestore Profile
+    try {
+      await adminAuth.setCustomUserClaims(userRecord.uid, {
+        role: "SUPER_ADMIN"
+      });
+
+      const userDocData = {
+        uid: userRecord.uid,
+        email: cleanEmail,
+        fullName: cleanFullName,
+        phone: cleanPhone,
+        designation: cleanDesignation,
+        role: "SUPER_ADMIN",
+        isActive: true,
+        mustChangePassword: true,
+        createdAt: admin.firestore.FieldValue.serverTimestamp()
+      };
+
+      await adminDb.collection("users").doc(userRecord.uid).set(userDocData);
+
+      // Clear any lockout record
+      try {
+        await adminDb.collection("loginLockouts").doc(cleanEmail).delete();
+      } catch (lockErr) {}
+
+      // Dispatch onboarding email
+      let emailSent = false;
+      try {
+        emailSent = await sendAdminCredentials({
+          name: cleanFullName,
+          email: cleanEmail,
+          tempPassword,
+          designation: cleanDesignation
+        });
+      } catch (emailErr) {
+        console.warn("[AdminRoutes] Email dispatch warning:", emailErr.message);
+      }
+
+      return res.status(201).json({
+        success: true,
+        message: "Administrator provisioned successfully.",
+        admin: {
+          uid: userRecord.uid,
+          email: cleanEmail,
+          fullName: cleanFullName,
+          phone: cleanPhone,
+          designation: cleanDesignation,
+          role: "SUPER_ADMIN",
+          tempPassword,
+          emailSent
+        }
+      });
+    } catch (saveError) {
+      console.error("[AdminRoutes] Rollback: Deleting orphan auth admin user:", saveError.message);
+      try {
+        await adminAuth.deleteUser(userRecord.uid);
+      } catch (delErr) {
+        console.error("[AdminRoutes] Cleanup error:", delErr.message);
+      }
+      throw saveError;
+    }
+  } catch (error) {
+    console.error("[AdminRoutes] Error provisioning administrator:", error);
+    return res.status(500).json({
+      error: "Failed to provision administrator.",
+      details: error.message
+    });
+  }
+});
+
+/**
+ * POST /api/admin/admins/:uid/resend
+ * Super Admin only: Regenerates temporary password and re-dispatches credentials.
+ */
+router.post("/admins/:uid/resend", verifyToken, requireSuperAdmin, async (req, res) => {
+  try {
+    const { uid } = req.params;
+    let userDoc = await adminDb.collection("users").doc(uid).get();
+    let d = userDoc.exists ? userDoc.data() : null;
+
+    let email = d?.email;
+    let fullName = d?.fullName || d?.displayName;
+    let designation = d?.designation || "Super Administrator";
+
+    if (!email) {
+      const authU = await adminAuth.getUser(uid);
+      email = authU.email;
+      fullName = fullName || authU.displayName;
+    }
+
+    if (!email) {
+      return res.status(404).json({ error: "Administrator email not found." });
+    }
+
+    const tempPassword = generateTemporaryPassword(10);
+    await adminAuth.updateUser(uid, { password: tempPassword });
+
+    // Clear lockout
+    try {
+      await adminDb.collection("loginLockouts").doc(email.toLowerCase()).delete();
+    } catch (e) {}
+
+    let emailSent = false;
+    try {
+      emailSent = await sendAdminCredentials({
+        name: fullName || "Administrator",
+        email,
+        tempPassword,
+        designation
+      });
+    } catch (e) {
+      console.warn("[AdminRoutes] Resend email warning:", e.message);
+    }
+
+    return res.json({
+      success: true,
+      message: `Credentials re-dispatched to ${email}.`,
+      tempPassword,
+      emailSent
+    });
+  } catch (error) {
+    console.error("[AdminRoutes] Error resending admin credentials:", error);
+    return res.status(500).json({
+      error: "Failed to resend administrator credentials.",
+      details: error.message
+    });
+  }
+});
+
+/**
+ * DELETE /api/admin/admins/:uid
+ * Super Admin only: Revokes and deletes an administrator account.
+ */
+router.delete("/admins/:uid", verifyToken, requireSuperAdmin, async (req, res) => {
+  try {
+    const { uid } = req.params;
+
+    // Disallow self-deletion
+    if (req.user && req.user.uid === uid) {
+      return res.status(400).json({
+        error: "Security restriction: You cannot revoke your own administrative account."
+      });
+    }
+
+    // Guard: Prevent deleting the last Super Admin
+    const superAdminSnap = await adminDb.collection("users").where("role", "==", "SUPER_ADMIN").get();
+    if (superAdminSnap.size <= 1) {
+      return res.status(400).json({
+        error: "Security restriction: Cannot remove the sole remaining Super Administrator."
+      });
+    }
+
+    // Delete Firestore record
+    await adminDb.collection("users").doc(uid).delete().catch(() => {});
+
+    // Delete Auth user
+    try {
+      await adminAuth.deleteUser(uid);
+    } catch (authErr) {
+      if (authErr.code !== "auth/user-not-found") {
+        console.warn("[AdminRoutes] Auth delete warning for admin:", authErr.message);
+      }
+    }
+
+    return res.json({
+      success: true,
+      deleted: true,
+      message: "Administrator account revoked successfully."
+    });
+  } catch (error) {
+    console.error("[AdminRoutes] Error deleting administrator:", error);
+    return res.status(500).json({
+      error: "Failed to revoke administrator account.",
+      details: error.message
     });
   }
 });
