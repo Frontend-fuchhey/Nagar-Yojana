@@ -2022,7 +2022,6 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                     : 'text-[#7a7a7a] hover:text-[#1d1d1f]'
                 }`}
               >
-                <Sliders className="w-3.5 h-3.5" />
                 <span>All Operations</span>
               </button>
 
@@ -2037,7 +2036,6 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                     : 'text-[#7a7a7a] hover:text-[#1d1d1f]'
                 }`}
               >
-                <Users className="w-3.5 h-3.5" />
                 <span>Ward Executives</span>
                 <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono leading-none ${
                   adminTaskTab === 'executives' ? 'bg-white/20 text-white' : 'bg-white text-[#7a7a7a] border border-[#e0e0e0]'
@@ -2057,7 +2055,6 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                     : 'text-[#7a7a7a] hover:text-[#1d1d1f]'
                 }`}
               >
-                <ShieldCheck className="w-3.5 h-3.5 text-[#8b5cf6]" />
                 <span>Admins</span>
                 <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono leading-none ${
                   adminTaskTab === 'admins' ? 'bg-white/20 text-white' : 'bg-white text-[#7a7a7a] border border-[#e0e0e0]'
@@ -2077,7 +2074,6 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                     : 'text-[#7a7a7a] hover:text-[#1d1d1f]'
                 }`}
               >
-                <UserCheck className="w-3.5 h-3.5" />
                 <span>Users</span>
                 <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono leading-none ${
                   adminTaskTab === 'users' ? 'bg-white/20 text-white' : 'bg-white text-[#7a7a7a] border border-[#e0e0e0]'
@@ -2097,7 +2093,6 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                     : 'text-[#7a7a7a] hover:text-[#1d1d1f]'
                 }`}
               >
-                <Lock className="w-3.5 h-3.5" />
                 <span>Locked Accounts</span>
                 {lockouts.length > 0 && (
                   <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono leading-none bg-[#c4232d] text-white">
