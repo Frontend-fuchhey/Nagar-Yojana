@@ -18,7 +18,7 @@ const router = express.Router();
  */
 router.post("/create-project", verifyToken, requireWardExec, async (req, res) => {
   try {
-    const { title, sector, location, budget, targetDate, date, description } = req.body;
+    const { title, sector, location, budget, startDate, endDate, targetDate, date, description, imageUrl } = req.body;
 
     if (!title || typeof title !== "string" || !title.trim()) {
       return res.status(400).json({ error: "Project title is required." });
@@ -26,6 +26,27 @@ router.post("/create-project", verifyToken, requireWardExec, async (req, res) =>
 
     if (!budget || (typeof budget !== "string" && typeof budget !== "number")) {
       return res.status(400).json({ error: "Budget allocation is required." });
+    }
+
+    const cleanStartDate = typeof startDate === "string" ? startDate.trim() : "";
+    const cleanEndDate = typeof endDate === "string" ? endDate.trim() : (targetDate || date || "").trim();
+
+    if (cleanStartDate && cleanEndDate && cleanEndDate < cleanStartDate) {
+      return res.status(400).json({ error: "End date cannot be earlier than start date." });
+    }
+
+    let cleanImageUrl = null;
+    if (typeof imageUrl === "string" && imageUrl.trim()) {
+      const trimmedImg = imageUrl.trim();
+      const isHttpUrl = /^https?:\/\/.+/i.test(trimmedImg);
+      const isDataImage = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmedImg);
+      if (!isHttpUrl && !isDataImage) {
+        return res.status(400).json({ error: "Invalid project image format. Please upload a PNG, JPG, or WebP image." });
+      }
+      if (trimmedImg.length > 750000) {
+        return res.status(400).json({ error: "Project image is too large. Please choose a smaller image." });
+      }
+      cleanImageUrl = trimmedImg;
     }
 
     // Ward is strictly tied to logged-in Ward Executive unless Super Admin
@@ -40,7 +61,7 @@ router.post("/create-project", verifyToken, requireWardExec, async (req, res) =>
     const cleanSector = sector ? sector.trim() : "Roads & Drainage";
     const cleanLocation = location ? location.trim() : `Ward ${wardNumber}, Biratnagar`;
     const cleanBudget = String(budget).trim();
-    const cleanTargetDate = (targetDate || date || "2082-01-01 (B.S.)").trim();
+    const cleanTargetDate = cleanEndDate || "TBD";
     const cleanDescription = (description || `Infrastructure development project in ${wardFormatted}`).trim();
 
     const newId = Date.now();
@@ -59,8 +80,11 @@ router.post("/create-project", verifyToken, requireWardExec, async (req, res) =>
       ward: wardFormatted,
       wardNumber: wardNumber,
       featured: false,
+      startDate: cleanStartDate || null,
+      endDate: cleanEndDate || null,
       date: cleanTargetDate,
       dateLabel: "Target Completion",
+      imageUrl: cleanImageUrl,
       createdAt: new Date().toISOString(),
       createdBy: req.user.email || req.user.uid,
     };
