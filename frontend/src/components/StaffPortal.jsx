@@ -6,6 +6,8 @@ import {
   setPersistence,
   browserSessionPersistence,
   sendPasswordResetEmail,
+  EmailAuthProvider,
+  reauthenticateWithCredential,
 } from 'firebase/auth';
 import {
   collection,
@@ -48,9 +50,14 @@ import {
   Plus,
   Eye,
   EyeOff,
+  Trash2,
+  Upload,
 } from 'lucide-react';
 import { auth, db } from '../firebase';
 import { API_BASE_URL } from '../apiConfig';
+import ConfirmDialog from './ConfirmDialog';
+import FirstLoginPasswordModal from './FirstLoginPasswordModal';
+import ExecutiveProfileView from './ExecutiveProfileView';
 
 const API_BASE = API_BASE_URL;
 
@@ -78,10 +85,14 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
   // Ward Executive: Create Project Form State
   const [createProjTitle, setCreateProjTitle] = useState('');
   const [createProjSector, setCreateProjSector] = useState('Roads & Drainage');
+  const [createProjCustomSector, setCreateProjCustomSector] = useState('');
   const [createProjLocation, setCreateProjLocation] = useState('');
   const [createProjBudget, setCreateProjBudget] = useState('');
-  const [createProjTargetDate, setCreateProjTargetDate] = useState('');
+  const [createProjStartDate, setCreateProjStartDate] = useState('');
+  const [createProjEndDate, setCreateProjEndDate] = useState('');
   const [createProjDescription, setCreateProjDescription] = useState('');
+  const [createProjImageUrl, setCreateProjImageUrl] = useState('');
+  const [createProjImageError, setCreateProjImageError] = useState('');
   const [createProjLoading, setCreateProjLoading] = useState(false);
   const [createProjFeedback, setCreateProjFeedback] = useState(null);
 
@@ -102,11 +113,14 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
   const [contractorUpdatingId, setContractorUpdatingId] = useState(null);
   const [contractorFeedbackMsg, setContractorFeedbackMsg] = useState({});
   const [contractorFormState, setContractorFormState] = useState({}); // { [projectId]: { progress, status, remarks } }
+  const [contractorProfileOpen, setContractorProfileOpen] = useState(false);
 
   // Municipal Maintenance State (when false, Ward Executive & staff logins are frozen; only Super Admin can log in)
   const [systemActive, setSystemActive] = useState(true);
   const [systemToggling, setSystemToggling] = useState(false);
   const [maintenanceModalOpen, setMaintenanceModalOpen] = useState(false);
+  const [actionDialog, setActionDialog] = useState(null);
+  const [actionDialogLoading, setActionDialogLoading] = useState(false);
   const isSigningInRef = useRef(false);
   const systemActiveRef = useRef(systemActive);
   systemActiveRef.current = systemActive;
@@ -156,6 +170,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
   const [userSearch, setUserSearch] = useState('');
   const [userRoleFilter, setUserRoleFilter] = useState('All');
   const [resettingUserEmail, setResettingUserEmail] = useState(null);
+  const [deletingUserUid, setDeletingUserUid] = useState(null);
   const [userResetFeedback, setUserResetFeedback] = useState({}); // { [email]: { type, text } }
   const [showProvisionForm, setShowProvisionForm] = useState(true);
   const [revokingUid, setRevokingUid] = useState(null);
@@ -692,21 +707,8 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
   };
 
   // Super Admin: Revoke Administrator
-  const handleRevokeAdmin = async (adminItem) => {
-    if (!adminItem?.uid) return;
-    if (adminItem.email?.toLowerCase() === currentUser?.email?.toLowerCase()) {
-      setAdminActionFeedback({
-        type: 'error',
-        message: 'Security Guard: You cannot revoke your own administrative account.',
-      });
-      return;
-    }
-
-    const confirmed = window.confirm(
-      `Are you sure you want to revoke administrative access for ${adminItem.fullName || adminItem.email}? This will delete their administrator credentials and access immediately.`
-    );
-    if (!confirmed) return;
-
+  const executeRevokeAdmin = async (adminItem) => {
+    setActionDialogLoading(true);
     setRevokingAdminUid(adminItem.uid);
     setAdminActionFeedback(null);
 
@@ -734,7 +736,110 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       });
     } finally {
       setRevokingAdminUid(null);
+      setActionDialogLoading(false);
+      setActionDialog(null);
     }
+  };
+
+  const handleRevokeAdmin = (adminItem) => {
+    if (!adminItem?.uid) return;
+    if (adminItem.email?.toLowerCase() === currentUser?.email?.toLowerCase()) {
+      setAdminActionFeedback({
+        type: 'error',
+        message: 'Security Guard: You cannot revoke your own administrative account.',
+      });
+      return;
+    }
+
+    setActionDialog({
+      mode: 'confirm',
+      tone: 'danger',
+      title: 'Revoke Administrator Access?',
+      subtitle: 'Biratnagar Metropolitan City · Administrative Gateway',
+      message: `Are you sure you want to revoke administrative access for ${adminItem.fullName || adminItem.email}?`,
+      detail: 'Their administrator credentials and system access will be permanently deleted immediately.',
+      confirmLabel: 'Revoke Access',
+      loadingLabel: 'Revoking...',
+      onConfirm: () => executeRevokeAdmin(adminItem),
+    });
+  };
+
+  // Super Admin: Permanently Delete User Account (Auth + Firestore + Lockouts)
+  const executeDeleteUser = async (userObj) => {
+    setActionDialogLoading(true);
+    setDeletingUserUid(userObj.uid);
+    try {
+      const token = await currentUser.getIdToken();
+      const emailQuery = userObj.email ? `?email=${encodeURIComponent(userObj.email)}` : '';
+      const res = await fetch(`${API_BASE}/api/admin/users/${userObj.uid}${emailQuery}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to delete user account.');
+      }
+
+      setSystemUsers((prev) =>
+        prev.filter((u) => u.uid !== userObj.uid && u.email?.toLowerCase() !== userObj.email?.toLowerCase())
+      );
+      setExecutives((prev) => prev.filter((e) => e.uid !== userObj.uid));
+      setAdmins((prev) => prev.filter((a) => a.uid !== userObj.uid));
+      fetchSystemUsers();
+      fetchExecutivesViaRest();
+      fetchAdmins();
+
+      setActionDialog({
+        mode: 'notice',
+        tone: 'success',
+        title: 'Account Deleted',
+        subtitle: 'Biratnagar Metropolitan City · System Users Directory',
+        message: `${userObj.fullName || userObj.email} has been permanently removed from authentication and the database.`,
+        confirmLabel: 'Done',
+      });
+    } catch (err) {
+      setActionDialog({
+        mode: 'notice',
+        tone: 'danger',
+        title: 'Could Not Delete Account',
+        subtitle: 'Biratnagar Metropolitan City · System Users Directory',
+        message: err.message || 'An unexpected error occurred while deleting the user account.',
+        confirmLabel: 'Close',
+      });
+    } finally {
+      setDeletingUserUid(null);
+      setActionDialogLoading(false);
+    }
+  };
+
+  const handleDeleteUser = (userObj) => {
+    if (!userObj?.uid) return;
+    if (
+      userObj.uid === currentUser?.uid ||
+      (userObj.email && userObj.email.toLowerCase() === currentUser?.email?.toLowerCase())
+    ) {
+      setActionDialog({
+        mode: 'notice',
+        tone: 'danger',
+        title: 'Action Not Allowed',
+        subtitle: 'Biratnagar Metropolitan City · Security Guard',
+        message: 'You cannot delete your own currently signed-in administrative account.',
+        confirmLabel: 'Close',
+      });
+      return;
+    }
+
+    setActionDialog({
+      mode: 'confirm',
+      tone: 'danger',
+      title: 'Delete User Account?',
+      subtitle: 'Biratnagar Metropolitan City · System Users Directory',
+      message: `Are you sure you want to permanently delete ${userObj.fullName || userObj.email} (${userObj.email})?`,
+      detail: 'This will permanently delete the user from Firebase Authentication, the Firestore database, and any lockout records. This action cannot be undone.',
+      confirmLabel: 'Delete Account',
+      loadingLabel: 'Deleting...',
+      onConfirm: () => executeDeleteUser(userObj),
+    });
   };
 
   // Super Admin: Load All System Users Directory
@@ -832,36 +937,46 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     };
   }, [userRole, currentUser]);
 
-  // 3. Ward Executive: Load Projects and Grievances
+  // 3. Ward Executive: Load Projects and Grievances strictly for this ward from Firestore
   const loadWardWorkspaceData = async (wardNum) => {
     try {
-      // Fetch Ward Projects
-      const projRes = await fetch(`${API_BASE}/api/projects`);
+      const targetWard = Number(wardNum);
+      if (!targetWard) {
+        setWardProjects([]);
+        setWardGrievances([]);
+        return;
+      }
+
+      // Fetch Ward Projects strictly filtered for this ward
+      const projRes = await fetch(`${API_BASE}/api/projects?wardNumber=${targetWard}`);
       if (projRes.ok) {
-        const allProj = await projRes.json();
-        const wardStr = `Ward ${wardNum < 10 ? '0' + wardNum : wardNum}`;
-        const wardStrAlt = `Ward ${wardNum}`;
-        const filtered = allProj.filter(
-          (p) =>
-            p.ward &&
-            (p.ward.toLowerCase() === wardStr.toLowerCase() ||
-              p.ward.toLowerCase() === wardStrAlt.toLowerCase() ||
-              p.ward.toLowerCase().includes(`ward ${wardNum}`))
-        );
-        setWardProjects(filtered.length > 0 ? filtered : allProj.slice(0, 2));
+        const wardProj = await projRes.json();
+        const strictFiltered = (Array.isArray(wardProj) ? wardProj : []).filter((p) => {
+          if (p.wardNumber !== undefined && p.wardNumber !== null) {
+            return Number(p.wardNumber) === targetWard;
+          }
+          const match = typeof p.ward === 'string' ? p.ward.match(/(\d+)/) : null;
+          return match ? Number(match[1]) === targetWard : false;
+        });
+        setWardProjects(strictFiltered);
+      } else {
+        setWardProjects([]);
       }
 
       // Fetch Grievances (Authenticated Staff)
       const token = currentUser ? await currentUser.getIdToken() : null;
-      const grvRes = await fetch(`${API_BASE}/api/grievances?wardNumber=${wardNum}`, {
+      const grvRes = await fetch(`${API_BASE}/api/grievances?wardNumber=${targetWard}`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       if (grvRes.ok) {
         const grvData = await grvRes.json();
-        setWardGrievances(grvData);
+        setWardGrievances(Array.isArray(grvData) ? grvData : []);
+      } else {
+        setWardGrievances([]);
       }
     } catch (err) {
       console.warn('Error loading ward workspace data:', err);
+      setWardProjects([]);
     }
   };
 
@@ -1268,6 +1383,103 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     }
   };
 
+  // Handler: Complete Mandatory First-Login Password Update (Ward Executives & Contractors)
+  const handleCompleteFirstLoginPassword = async (newPassword) => {
+    if (!currentUser) {
+      throw new Error('Session expired. Please sign in again.');
+    }
+
+    const token = await currentUser.getIdToken();
+    const res = await fetch(`${API_BASE}/api/auth/complete-first-login-password`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ newPassword }),
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Failed to update password.');
+    }
+
+    // Re-authenticate silently with the new password so the active Firebase session stays valid
+    isSigningInRef.current = true;
+    try {
+      await setPersistence(auth, browserSessionPersistence);
+      const refreshed = await signInWithEmailAndPassword(auth, currentUser.email, newPassword);
+      sessionStorage.setItem('staff_session_active', '1');
+      localStorage.setItem('staff_last_active', String(Date.now()));
+      setCurrentUser(refreshed.user);
+    } finally {
+      isSigningInRef.current = false;
+    }
+
+    setUserProfile((prev) => (prev ? { ...prev, mustChangePassword: false } : prev));
+  };
+
+  // Handler: Profile Password Change (Requires verifying current password against Firebase Auth first)
+  const handleChangeProfilePassword = async (currentPassword, newPassword) => {
+    if (!currentUser || !currentUser.email) {
+      throw new Error('Session expired. Please sign in again.');
+    }
+
+    const cleanCurrent = (currentPassword || '')
+      .trim()
+      .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '');
+    const cleanNew = (newPassword || '')
+      .trim()
+      .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '');
+
+    // 1. Verify old/current password directly against Firebase Auth (never stored in frontend)
+    try {
+      const credential = EmailAuthProvider.credential(currentUser.email, cleanCurrent);
+      await reauthenticateWithCredential(currentUser, credential);
+    } catch (authErr) {
+      if (
+        authErr.code === 'auth/wrong-password' ||
+        authErr.code === 'auth/invalid-credential'
+      ) {
+        throw new Error('Current password is incorrect. Please check and try again.');
+      }
+      if (authErr.code === 'auth/too-many-requests') {
+        throw new Error('Too many failed attempts. Please wait a moment before trying again.');
+      }
+      throw new Error(authErr.message || 'Could not verify your current password.');
+    }
+
+    // 2. Force-refresh ID token so backend sees the fresh `auth_time` proof of re-authentication
+    const freshToken = await currentUser.getIdToken(true);
+    const res = await fetch(`${API_BASE}/api/auth/change-password`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${freshToken}`,
+      },
+      body: JSON.stringify({ newPassword: cleanNew }),
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Failed to update password.');
+    }
+
+    // 3. Re-authenticate silently with the new password so the active session stays valid
+    isSigningInRef.current = true;
+    try {
+      await setPersistence(auth, browserSessionPersistence);
+      const refreshed = await signInWithEmailAndPassword(auth, currentUser.email, cleanNew);
+      sessionStorage.setItem('staff_session_active', '1');
+      localStorage.setItem('staff_last_active', String(Date.now()));
+      setCurrentUser(refreshed.user);
+    } finally {
+      isSigningInRef.current = false;
+    }
+
+    setUserProfile((prev) => (prev ? { ...prev, mustChangePassword: false } : prev));
+  };
+
   // Handler: Sign Out
   const handleSignOut = async () => {
     try {
@@ -1348,13 +1560,8 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
   };
 
   // Handler: Revoke Ward Executive Access and Delete User
-  const handleRevokeExecutive = async (exec) => {
-    if (!exec || !exec.uid) return;
-    const confirmed = window.confirm(
-      `Are you sure you want to revoke access and remove ${exec.fullName || 'this executive'} from Ward ${exec.wardNumber}? Their login credentials will be permanently deleted.`
-    );
-    if (!confirmed) return;
-
+  const executeRevokeExecutive = async (exec) => {
+    setActionDialogLoading(true);
     setRevokingUid(exec.uid);
     setActionFeedback(null);
     try {
@@ -1384,8 +1591,25 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       });
     } finally {
       setRevokingUid(null);
+      setActionDialogLoading(false);
+      setActionDialog(null);
       setTimeout(() => setActionFeedback(null), 5000);
     }
+  };
+
+  const handleRevokeExecutive = (exec) => {
+    if (!exec || !exec.uid) return;
+    setActionDialog({
+      mode: 'confirm',
+      tone: 'danger',
+      title: 'Revoke Executive Access?',
+      subtitle: `Biratnagar Metropolitan City · Ward ${String(exec.wardNumber).padStart(2, '0')} Jurisdiction`,
+      message: `Are you sure you want to revoke access and remove ${exec.fullName || 'this executive'} from Ward ${exec.wardNumber}?`,
+      detail: 'Their login credentials and ward portal access will be permanently deleted.',
+      confirmLabel: 'Revoke Access',
+      loadingLabel: 'Revoking...',
+      onConfirm: () => executeRevokeExecutive(exec),
+    });
   };
 
   // Handler: Resend Ward Executive Credentials
@@ -1563,20 +1787,73 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     return `CON-${ward}-${sameWard.length + 1}`;
   }, [userProfile?.wardNumber, wardContractors]);
 
+  // Helper: Compress and convert uploaded project photo into a compact JPEG data URL for Firestore
+  const handleProjectImageSelect = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setCreateProjImageError('');
+
+    if (!file.type.startsWith('image/')) {
+      setCreateProjImageError('Please select a valid image file (JPG, PNG, or WebP).');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const maxWidth = 960;
+        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const compressed = canvas.toDataURL('image/jpeg', 0.78);
+        if (compressed.length > 700000) {
+          setCreateProjImageError('Image is still too large after compression. Please choose a smaller photo.');
+          return;
+        }
+        setCreateProjImageUrl(compressed);
+      };
+      img.onerror = () => {
+        setCreateProjImageError('Could not read the selected image. Please try another file.');
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  };
+
   // Handler: Executive Creates a New Project
   const handleCreateProject = async (e) => {
     e.preventDefault();
     setCreateProjLoading(true);
     setCreateProjFeedback(null);
     try {
+      const resolvedSector =
+        createProjSector === 'Other' ? createProjCustomSector.trim() : createProjSector;
+      if (!resolvedSector) {
+        throw new Error('Please enter a sector classification name.');
+      }
+
+      if (!createProjStartDate || !createProjEndDate) {
+        throw new Error('Please select both a start date and an end date.');
+      }
+      if (createProjEndDate < createProjStartDate) {
+        throw new Error('End date cannot be earlier than the start date.');
+      }
+
       const token = await currentUser.getIdToken();
       const payload = {
         title: createProjTitle.trim(),
-        sector: createProjSector,
+        sector: resolvedSector,
         location: createProjLocation.trim(),
         budget: createProjBudget.trim(),
-        targetDate: createProjTargetDate.trim(),
+        startDate: createProjStartDate,
+        endDate: createProjEndDate,
+        targetDate: createProjEndDate,
         description: createProjDescription.trim(),
+        imageUrl: createProjImageUrl || null,
         wardNumber: userProfile?.wardNumber || 4,
       };
 
@@ -1600,10 +1877,15 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       });
 
       setCreateProjTitle('');
+      setCreateProjSector('Roads & Drainage');
+      setCreateProjCustomSector('');
       setCreateProjLocation('');
       setCreateProjBudget('');
-      setCreateProjTargetDate('');
+      setCreateProjStartDate('');
+      setCreateProjEndDate('');
       setCreateProjDescription('');
+      setCreateProjImageUrl('');
+      setCreateProjImageError('');
 
       if (userProfile?.wardNumber) {
         await loadWardWorkspaceData(userProfile.wardNumber);
@@ -1685,22 +1967,33 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to resend credentials.');
-      alert(data.emailSent ? `Credentials resent to ${contractor.email}!` : 'Credentials updated.');
+      setActionDialog({
+        mode: 'notice',
+        tone: 'success',
+        title: 'Credentials Dispatched',
+        subtitle: 'Biratnagar Metropolitan City · Ward Executive Portal',
+        message: data.emailSent
+          ? `Fresh login credentials have been resent to ${contractor.email}.`
+          : `Contractor credentials for ${contractor.email} have been updated.`,
+        confirmLabel: 'Done',
+      });
     } catch (err) {
-      alert('Error resending credentials: ' + (err.message || 'Error'));
+      setActionDialog({
+        mode: 'notice',
+        tone: 'danger',
+        title: 'Could Not Resend Credentials',
+        subtitle: 'Biratnagar Metropolitan City · Ward Executive Portal',
+        message: err.message || 'An unexpected error occurred while resending credentials.',
+        confirmLabel: 'Close',
+      });
     } finally {
       setResendingContractorUid(null);
     }
   };
 
   // Handler: Revoke Contractor
-  const handleRevokeContractor = async (contractor) => {
-    if (!contractor || !contractor.uid) return;
-    const confirmed = window.confirm(
-      `Revoke contractor appointment for ${contractor.companyName || contractor.email}? Their portal access will be permanently revoked.`
-    );
-    if (!confirmed) return;
-
+  const executeRevokeContractor = async (contractor) => {
+    setActionDialogLoading(true);
     setRevokingContractorUid(contractor.uid);
     try {
       const token = await currentUser.getIdToken();
@@ -1712,16 +2005,100 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       if (!res.ok) throw new Error(data.error || 'Failed to revoke contractor.');
       await loadWardContractors();
       if (userProfile?.wardNumber) await loadWardWorkspaceData(userProfile.wardNumber);
+      setActionDialog(null);
     } catch (err) {
-      alert('Error revoking contractor: ' + (err.message || 'Error'));
+      setActionDialog({
+        mode: 'notice',
+        tone: 'danger',
+        title: 'Revocation Failed',
+        subtitle: 'Biratnagar Metropolitan City · Ward Executive Portal',
+        message: err.message || 'An unexpected error occurred while revoking contractor access.',
+        confirmLabel: 'Close',
+      });
     } finally {
       setRevokingContractorUid(null);
+      setActionDialogLoading(false);
     }
+  };
+
+  const handleRevokeContractor = (contractor) => {
+    if (!contractor || !contractor.uid) return;
+    setActionDialog({
+      mode: 'confirm',
+      tone: 'danger',
+      title: 'Revoke Contractor Access?',
+      subtitle: 'Biratnagar Metropolitan City · Ward Executive Portal',
+      message: `Are you sure you want to revoke the contractor appointment for ${contractor.companyName || contractor.email}?`,
+      detail: 'Their contractor portal access and login credentials will be permanently revoked.',
+      confirmLabel: 'Revoke Access',
+      loadingLabel: 'Revoking...',
+      onConfirm: () => executeRevokeContractor(contractor),
+    });
+  };
+
+  // Helper: Compress and attach contractor progress photo for a project
+  const handleContractorProgressImageSelect = (projectId, e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (!file.type.startsWith('image/')) {
+      setContractorFeedbackMsg((prev) => ({
+        ...prev,
+        [projectId]: { type: 'error', text: 'Please select a valid image file (JPG, PNG, or WebP).' },
+      }));
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const maxWidth = 960;
+        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const compressed = canvas.toDataURL('image/jpeg', 0.78);
+        if (compressed.length > 700000) {
+          setContractorFeedbackMsg((prev) => ({
+            ...prev,
+            [projectId]: { type: 'error', text: 'Photo is too large. Please choose a smaller image.' },
+          }));
+          return;
+        }
+        setContractorFeedbackMsg((prev) => ({ ...prev, [projectId]: null }));
+        setContractorFormState((prev) => ({
+          ...prev,
+          [projectId]: {
+            ...(prev[projectId] || {}),
+            progressImage: compressed,
+          },
+        }));
+      };
+      img.onerror = () => {
+        setContractorFeedbackMsg((prev) => ({
+          ...prev,
+          [projectId]: { type: 'error', text: 'Could not read the selected image. Please try another file.' },
+        }));
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
   };
 
   // Handler: Contractor Saves Project Milestone Progress
   const handleContractorSaveProgress = async (projectId) => {
     const fState = contractorFormState[projectId] || {};
+    if (!fState.progressImage) {
+      setContractorFeedbackMsg((prev) => ({
+        ...prev,
+        [projectId]: { type: 'error', text: 'Please upload a site progress photo before saving.' },
+      }));
+      return;
+    }
+
     setContractorUpdatingId(projectId);
     setContractorFeedbackMsg((prev) => ({ ...prev, [projectId]: null }));
     try {
@@ -1736,6 +2113,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
           progress: fState.progress,
           status: fState.status,
           remarks: fState.remarks,
+          imageUrl: fState.progressImage,
         }),
       });
       const data = await res.json();
@@ -1743,17 +2121,30 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
 
       setContractorFeedbackMsg((prev) => ({
         ...prev,
-        [projectId]: { type: 'success', text: 'Milestone progress saved successfully!' },
+        [projectId]: { type: 'success', text: 'Milestone progress & photo published to public portal!' },
       }));
 
-      // Update local projects
+      // Update local projects and clear uploaded photo for next update
       setContractorProjects((prev) =>
         prev.map((p) =>
           p.id === projectId
-            ? { ...p, progress: Number(fState.progress), status: fState.status, contractorRemarks: fState.remarks }
+            ? {
+                ...p,
+                progress: Number(fState.progress),
+                status: fState.status,
+                contractorRemarks: fState.remarks,
+                imageUrl: fState.progressImage,
+              }
             : p
         )
       );
+      setContractorFormState((prev) => ({
+        ...prev,
+        [projectId]: {
+          ...(prev[projectId] || {}),
+          progressImage: '',
+        },
+      }));
 
       setTimeout(() => {
         setContractorFeedbackMsg((prev) => {
@@ -3513,6 +3904,35 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                                     <Mail className="w-3.5 h-3.5" />
                                     <span>Email</span>
                                   </a>
+
+                                  {/* Delete Account Button */}
+                                  {(() => {
+                                    const isSelf =
+                                      u.uid === currentUser?.uid ||
+                                      (u.email &&
+                                        currentUser?.email &&
+                                        u.email.toLowerCase() === currentUser.email.toLowerCase());
+                                    return (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteUser(u)}
+                                        disabled={isSelf || deletingUserUid === u.uid}
+                                        title={
+                                          isSelf
+                                            ? 'You cannot delete your own account'
+                                            : `Permanently delete ${u.fullName || u.email}`
+                                        }
+                                        aria-label={`Delete account for ${u.fullName || u.email}`}
+                                        className="inline-flex items-center justify-center w-8 h-8 rounded-full text-[#c4232d] bg-[#fff5f5] hover:bg-[#ffe5e5] border border-[#ffd6d6] transition-all cursor-pointer shadow-2xs disabled:opacity-40 disabled:cursor-not-allowed"
+                                      >
+                                        {deletingUserUid === u.uid ? (
+                                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                        ) : (
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        )}
+                                      </button>
+                                    );
+                                  })()}
                                 </div>
 
                                 {userResetFeedback[u.email] && (
@@ -3662,6 +4082,25 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
             </div>
           </div>
         )}
+
+        {/* Centered Blurred Confirmation & Notice Dialog */}
+        <ConfirmDialog
+          open={Boolean(actionDialog)}
+          mode={actionDialog?.mode}
+          tone={actionDialog?.tone}
+          title={actionDialog?.title}
+          subtitle={actionDialog?.subtitle}
+          message={actionDialog?.message}
+          detail={actionDialog?.detail}
+          confirmLabel={actionDialog?.confirmLabel}
+          cancelLabel={actionDialog?.cancelLabel}
+          loadingLabel={actionDialog?.loadingLabel}
+          loading={actionDialogLoading}
+          onConfirm={actionDialog?.onConfirm}
+          onClose={() => {
+            if (!actionDialogLoading) setActionDialog(null);
+          }}
+        />
       </div>
     );
   }
@@ -3697,6 +4136,15 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
   // VIEW 2.5: CONTRACTOR WORKSPACE
   // ==========================================
   if (userRole === 'CONTRACTOR') {
+    const contractorDisplayName =
+      userProfile?.companyName || userProfile?.displayName || 'Civic Contractor';
+    const contractorInitials = contractorDisplayName
+      .split(' ')
+      .map((p) => p[0])
+      .join('')
+      .toUpperCase()
+      .slice(0, 2);
+
     return (
       <div className="min-h-screen bg-[#f5f5f7] text-[#1d1d1f] selection:bg-[#0066cc] selection:text-white flex flex-col font-sans">
         {/* Contractor Top Header */}
@@ -3714,12 +4162,9 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                     <span className="text-[#DC143C]">Nagar</span>
                     <span className="text-[#156947]">योजना</span>
                   </span>
-                  <span className="px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider rounded-full bg-[#eefaf3] text-[#156947] border border-[#cfeedd]">
-                    Civic Contractor Workspace
-                  </span>
                 </div>
                 <p className="text-[11px] text-[#7a7a7a]">
-                  Biratnagar Metropolitan City · Field Progress & Execution
+                  Biratnagar Metropolitan City · Contractor Portal
                 </p>
               </div>
             </div>
@@ -3727,20 +4172,24 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
             <div className="flex items-center gap-3">
               <button
                 type="button"
-                onClick={onReturnToPublic}
-                className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium text-[#1d1d1f] bg-white hover:bg-[#f5f5f7] border border-[#e0e0e0] transition-colors cursor-pointer"
+                onClick={() => setContractorProfileOpen((open) => !open)}
+                className={`inline-flex items-center gap-2 pl-1.5 pr-3.5 py-1.5 rounded-full text-xs font-semibold border transition-colors cursor-pointer ${
+                  contractorProfileOpen
+                    ? 'bg-[#1d1d1f] text-white border-[#1d1d1f]'
+                    : 'bg-white text-[#1d1d1f] hover:bg-[#f5f5f7] border-[#e0e0e0]'
+                }`}
+                title="Open Contractor Profile"
               >
-                <ArrowLeft className="w-3.5 h-3.5 text-[#7a7a7a]" />
-                <span>Public Site</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleSignOut}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold text-[#c4232d] bg-[#fff5f5] hover:bg-[#ffe9e9] border border-[#ffd6d6] transition-colors cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>Sign Out</span>
+                <span
+                  className={`w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold ${
+                    contractorProfileOpen
+                      ? 'bg-white text-[#1d1d1f]'
+                      : 'bg-[#1d1d1f] text-white'
+                  }`}
+                >
+                  {contractorInitials}
+                </span>
+                <span>Profile</span>
               </button>
             </div>
           </div>
@@ -3748,20 +4197,26 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
 
         {/* Contractor Main Body */}
         <main className="max-w-[1400px] mx-auto px-4 sm:px-6 py-6 sm:py-8 flex-1 w-full space-y-6">
-          {/* Welcome Profile Card */}
+          {contractorProfileOpen ? (
+            <ExecutiveProfileView
+              userProfile={userProfile}
+              userEmail={currentUser?.email || userProfile?.email || ''}
+              roleLabel="Authorized Civic Contractor"
+              onBack={() => setContractorProfileOpen(false)}
+              onUpdatePassword={handleChangeProfilePassword}
+              onSignOut={handleSignOut}
+            />
+          ) : (
+            <>
+          {/* Contractor Workspace Banner */}
           <section className="bg-white border border-[#e0e0e0] rounded-[18px] p-6 sm:p-7 text-[#1d1d1f] flex flex-col md:flex-row md:items-center justify-between gap-6 shadow-sm">
-            <div className="space-y-2">
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <span className="px-3 py-1 rounded-full text-xs font-mono font-bold bg-[#eefaf3] text-[#156947] border border-[#cfeedd]">
-                  Contractor ID: {userProfile?.contractorId || 'CON-4-1'}
-                </span>
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-[#eef5ff] text-[#0066cc] border border-[#d6e6fb]">
-                  Jurisdiction: Ward {userProfile?.wardNumber || '04'}
-                </span>
-              </div>
+            <div className="space-y-1.5">
+              <p className="text-xs font-semibold text-[#156947]">
+                Authorized Civic Contractor · Ward {userProfile?.wardNumber || '04'}
+              </p>
 
               <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight">
-                {userProfile?.companyName || userProfile?.displayName || 'Civic Infrastructure Contractor'}
+                {contractorDisplayName}
               </h1>
               <p className="text-sm text-[#7a7a7a]">
                 Logged In: <strong className="text-[#1d1d1f]">{currentUser.email}</strong> · Biratnagar Metropolitan City Appointed Vendor
@@ -3932,9 +4387,67 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                               [project.id]: { ...fState, remarks: val },
                             }));
                           }}
-                          placeholder="e.g. Sub-grade excavation completed; gravel compaction scheduled."
                           className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] px-3 py-2 text-xs text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#156947] focus:border-transparent"
                         />
+                      </div>
+
+                      {/* Required Progress Photo Upload (Displayed on Public Portal) */}
+                      <div>
+                        <label className="block text-xs font-semibold text-[#333333] mb-1">
+                          Site Progress Photo <span className="text-[#c4232d]">*</span>
+                        </label>
+                        <p className="text-[11px] text-[#7a7a7a] mb-2">
+                          Required for every update. This photo will be displayed on the public portal.
+                        </p>
+
+                        {fState.progressImage ? (
+                          <div className="relative rounded-[11px] overflow-hidden border border-[#e0e0e0] bg-[#fafafc]">
+                            <img
+                              src={fState.progressImage}
+                              alt="Uploaded progress preview"
+                              className="w-full h-40 object-cover"
+                            />
+                            <div className="absolute top-2 right-2 flex items-center gap-1.5">
+                              <label className="px-2.5 py-1 rounded-lg text-[11px] font-medium text-[#1d1d1f] bg-white/90 hover:bg-white border border-black/[0.10] shadow-xs cursor-pointer transition-colors">
+                                <span>Change</span>
+                                <input
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp"
+                                  onChange={(e) => handleContractorProgressImageSelect(project.id, e)}
+                                  className="hidden"
+                                />
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setContractorFormState((prev) => ({
+                                    ...prev,
+                                    [project.id]: { ...fState, progressImage: '' },
+                                  }))
+                                }
+                                className="px-2.5 py-1 rounded-lg text-[11px] font-medium text-[#c4232d] bg-white/90 hover:bg-white border border-black/[0.10] shadow-xs cursor-pointer transition-colors"
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <label className="flex flex-col items-center justify-center gap-1 w-full h-28 rounded-[11px] border border-dashed border-[#d0d0d5] bg-[#fafafc] hover:bg-[#f2f2f5] transition-colors cursor-pointer">
+                            <Upload className="w-4 h-4 text-[#7a7a7a]" strokeWidth={1.75} />
+                            <span className="text-xs font-medium text-[#1d1d1f]">
+                              Upload site progress photo
+                            </span>
+                            <span className="text-[11px] text-[#7a7a7a]">
+                              JPG, PNG, or WebP
+                            </span>
+                            <input
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp"
+                              onChange={(e) => handleContractorProgressImageSelect(project.id, e)}
+                              className="hidden"
+                            />
+                          </label>
+                        )}
                       </div>
 
                       {/* Save Button & Feedback */}
@@ -3960,9 +4473,10 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
 
                         <button
                           type="button"
-                          disabled={contractorUpdatingId === project.id}
+                          disabled={contractorUpdatingId === project.id || !fState.progressImage}
                           onClick={() => handleContractorSaveProgress(project.id)}
-                          className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-full text-xs font-semibold text-white bg-[#156947] hover:bg-[#0f4f35] transition-all shadow-sm cursor-pointer disabled:opacity-60"
+                          title={!fState.progressImage ? 'Upload a progress photo to save' : undefined}
+                          className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-full text-xs font-semibold text-white bg-[#156947] hover:bg-[#0f4f35] transition-colors shadow-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           {contractorUpdatingId === project.id ? (
                             <>
@@ -3983,7 +4497,17 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
               })}
             </div>
           )}
+            </>
+          )}
         </main>
+
+        {/* Mandatory First-Login Password Setup Modal (Contractors) */}
+        <FirstLoginPasswordModal
+          open={Boolean(currentUser && userProfile?.mustChangePassword)}
+          userEmail={currentUser?.email || userProfile?.email || ''}
+          userRole={userRole}
+          onSubmitPassword={handleCompleteFirstLoginPassword}
+        />
       </div>
     );
   }
@@ -3991,6 +4515,14 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
   // ==========================================
   // VIEW 3: WARD EXECUTIVE WORKSPACE
   // ==========================================
+  const execDisplayName = userProfile?.displayName || userProfile?.fullName || 'Ward Executive';
+  const execInitials = execDisplayName
+    .split(' ')
+    .map((p) => p[0])
+    .join('')
+    .toUpperCase()
+    .slice(0, 2);
+
   return (
     <div className="min-h-screen bg-[#f5f5f7] text-[#1d1d1f] selection:bg-[#0066cc] selection:text-white flex flex-col font-sans">
       {/* Ward Executive Top Header */}
@@ -4008,9 +4540,6 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                   <span className="text-[#DC143C]">Nagar</span>
                   <span className="text-[#156947]">योजना</span>
                 </span>
-                <span className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider rounded-full bg-[#eefaf3] text-[#156947] border border-[#cfeedd]">
-                  Ward {userProfile?.wardNumber || '04'} Executive
-                </span>
               </div>
               <p className="text-[11px] text-[#7a7a7a]">
                 Biratnagar Metropolitan City · Executive Portal
@@ -4021,20 +4550,24 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
           <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={onReturnToPublic}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium text-[#1d1d1f] bg-white hover:bg-[#f5f5f7] border border-[#e0e0e0] transition-colors cursor-pointer"
+              onClick={() => setActiveTab(activeTab === 'profile' ? 'projects' : 'profile')}
+              className={`inline-flex items-center gap-2 pl-1.5 pr-3.5 py-1.5 rounded-full text-xs font-semibold border transition-colors cursor-pointer ${
+                activeTab === 'profile'
+                  ? 'bg-[#1d1d1f] text-white border-[#1d1d1f]'
+                  : 'bg-white text-[#1d1d1f] hover:bg-[#f5f5f7] border-[#e0e0e0]'
+              }`}
+              title="Open Executive Profile"
             >
-              <ArrowLeft className="w-3.5 h-3.5 text-[#7a7a7a]" />
-              <span>Public Site</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold text-[#c4232d] bg-[#fff5f5] hover:bg-[#ffe9e9] border border-[#ffd6d6] transition-colors cursor-pointer"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Sign Out</span>
+              <span
+                className={`w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold ${
+                  activeTab === 'profile'
+                    ? 'bg-white text-[#1d1d1f]'
+                    : 'bg-[#1d1d1f] text-white'
+                }`}
+              >
+                {execInitials}
+              </span>
+              <span>Profile</span>
             </button>
           </div>
         </div>
@@ -4042,24 +4575,28 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
 
       {/* Ward Executive Main Container */}
       <main className="max-w-[1400px] mx-auto px-4 sm:px-6 py-6 sm:py-8 flex-1 w-full space-y-6">
-        {/* Profile & Executive Badge Banner */}
+        {activeTab === 'profile' ? (
+          <ExecutiveProfileView
+            userProfile={userProfile}
+            userEmail={currentUser?.email || userProfile?.email || ''}
+            onBack={() => setActiveTab('projects')}
+            onUpdatePassword={handleChangeProfilePassword}
+            onSignOut={handleSignOut}
+          />
+        ) : (
+          <>
+        {/* Executive Workspace Banner */}
         <section className="bg-white border border-[#e0e0e0] rounded-[18px] p-6 sm:p-7 text-[#1d1d1f] flex flex-col md:flex-row md:items-center justify-between gap-6 shadow-sm">
-          <div className="space-y-2">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <span className="px-3 py-1 rounded-full text-xs font-mono font-bold bg-[#eef5ff] text-[#0066cc] border border-[#d6e6fb]">
-                ID: {userProfile?.executiveId || `WE-${userProfile?.wardNumber || 4}-1`}
-              </span>
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-[#eefaf3] text-[#156947] border border-[#cfeedd]">
-                <span className="w-2 h-2 rounded-full bg-[#2e9d6a]" />
-                Authorized Ward Executive
-              </span>
-            </div>
+          <div className="space-y-1.5">
+            <p className="text-xs font-semibold text-[#156947]">
+              Authorized Ward Executive
+            </p>
 
             <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight">
               Ward {userProfile?.wardNumber || '04'} Executive Workspace
             </h1>
             <p className="text-sm text-[#7a7a7a]">
-              Executive: <strong className="text-[#1d1d1f]">{userProfile?.displayName || userProfile?.fullName || 'Ward Executive'}</strong> · Contact: {currentUser.email}
+              Executive: <strong className="text-[#1d1d1f]">{execDisplayName}</strong> · Contact: {currentUser.email}
             </p>
           </div>
 
@@ -4097,32 +4634,6 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
           >
             <Building2 className="w-4 h-4" />
             <span>Ward Projects ({wardProjects.length})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('create-project')}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
-              activeTab === 'create-project'
-                ? 'bg-[#0066cc] text-white shadow-sm'
-                : 'bg-white text-[#1d1d1f] hover:bg-[#f5f5f7] border border-[#e0e0e0]'
-            }`}
-          >
-            <Plus className="w-4 h-4" />
-            <span>+ Create Project</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('appoint-contractor')}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
-              activeTab === 'appoint-contractor'
-                ? 'bg-[#0066cc] text-white shadow-sm'
-                : 'bg-white text-[#1d1d1f] hover:bg-[#f5f5f7] border border-[#e0e0e0]'
-            }`}
-          >
-            <Briefcase className="w-4 h-4" />
-            <span>Appoint Contractor</span>
           </button>
 
           <button
@@ -4274,11 +4785,6 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
         {activeTab === 'create-project' && (
           <section className="bg-white rounded-[18px] p-6 sm:p-8 border border-[#e0e0e0] shadow-sm max-w-2xl mx-auto space-y-6">
             <div>
-              <div className="flex items-center gap-2 mb-1">
-                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-[#eef5ff] text-[#0066cc] border border-[#d6e6fb]">
-                  Ward {userProfile?.wardNumber || '04'} Development
-                </span>
-              </div>
               <h2 className="text-xl font-semibold text-[#1d1d1f] tracking-tight">
                 Create Civic Infrastructure Project
               </h2>
@@ -4314,7 +4820,6 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                   required
                   value={createProjTitle}
                   onChange={(e) => setCreateProjTitle(e.target.value)}
-                  placeholder="e.g. Ward 04 Solar Streetlight Installation"
                   className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] px-3.5 py-2.5 text-sm text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3] focus:border-transparent"
                 />
               </div>
@@ -4326,7 +4831,11 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                   </label>
                   <select
                     value={createProjSector}
-                    onChange={(e) => setCreateProjSector(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setCreateProjSector(val);
+                      if (val !== 'Other') setCreateProjCustomSector('');
+                    }}
                     className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] px-3.5 py-2.5 text-xs font-semibold text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3] focus:border-transparent cursor-pointer"
                   >
                     <option value="Roads & Drainage">Roads & Drainage</option>
@@ -4335,7 +4844,18 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                     <option value="Electricity & Energy">Electricity & Energy</option>
                     <option value="Urban Beautification">Urban Beautification</option>
                     <option value="Waste Management">Waste Management</option>
+                    <option value="Other">Other</option>
                   </select>
+                  {createProjSector === 'Other' && (
+                    <input
+                      type="text"
+                      required
+                      value={createProjCustomSector}
+                      onChange={(e) => setCreateProjCustomSector(e.target.value)}
+                      aria-label="Custom sector classification"
+                      className="mt-2 w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] px-3.5 py-2.5 text-sm text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3] focus:border-transparent"
+                    />
+                  )}
                 </div>
 
                 <div>
@@ -4347,39 +4867,78 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                     required
                     value={createProjLocation}
                     onChange={(e) => setCreateProjLocation(e.target.value)}
-                    placeholder="e.g. Main Chowk, Ward 04"
                     className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] px-3.5 py-2.5 text-sm text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3] focus:border-transparent"
                   />
                 </div>
               </div>
 
+              <div>
+                <label className="block text-xs font-semibold text-[#333333] mb-1">
+                  Budget Allocation (NPR) <span className="text-[#c4232d]">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={createProjBudget}
+                  onChange={(e) => setCreateProjBudget(e.target.value)}
+                  className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] px-3.5 py-2.5 text-sm font-mono text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3] focus:border-transparent"
+                />
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-semibold text-[#333333] mb-1">
-                    Budget Allocation (NPR) <span className="text-[#c4232d]">*</span>
+                  <label
+                    htmlFor="create-proj-start-date"
+                    className="block text-xs font-semibold text-[#333333] mb-1"
+                  >
+                    Start Date <span className="text-[#c4232d]">*</span>
                   </label>
-                  <input
-                    type="text"
-                    required
-                    value={createProjBudget}
-                    onChange={(e) => setCreateProjBudget(e.target.value)}
-                    placeholder="e.g. 50,00,000"
-                    className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] px-3.5 py-2.5 text-sm font-mono text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3] focus:border-transparent"
-                  />
+                  <div className="relative">
+                    <input
+                      id="create-proj-start-date"
+                      type="date"
+                      required
+                      value={createProjStartDate}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setCreateProjStartDate(val);
+                        if (createProjEndDate && val && createProjEndDate < val) {
+                          setCreateProjEndDate(val);
+                        }
+                      }}
+                      onClick={(e) => {
+                        try {
+                          e.currentTarget.showPicker?.();
+                        } catch {}
+                      }}
+                      className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] px-3.5 py-2.5 text-sm font-mono text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3] focus:border-transparent cursor-pointer"
+                    />
+                  </div>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-[#333333] mb-1">
-                    Target Completion Date <span className="text-[#c4232d]">*</span>
+                  <label
+                    htmlFor="create-proj-end-date"
+                    className="block text-xs font-semibold text-[#333333] mb-1"
+                  >
+                    End Date <span className="text-[#c4232d]">*</span>
                   </label>
-                  <input
-                    type="text"
-                    required
-                    value={createProjTargetDate}
-                    onChange={(e) => setCreateProjTargetDate(e.target.value)}
-                    placeholder="e.g. 2082-04-15 (B.S.)"
-                    className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] px-3.5 py-2.5 text-sm text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3] focus:border-transparent"
-                  />
+                  <div className="relative">
+                    <input
+                      id="create-proj-end-date"
+                      type="date"
+                      required
+                      min={createProjStartDate || undefined}
+                      value={createProjEndDate}
+                      onChange={(e) => setCreateProjEndDate(e.target.value)}
+                      onClick={(e) => {
+                        try {
+                          e.currentTarget.showPicker?.();
+                        } catch {}
+                      }}
+                      className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] px-3.5 py-2.5 text-sm font-mono text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3] focus:border-transparent cursor-pointer"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -4392,9 +4951,66 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                   rows={3}
                   value={createProjDescription}
                   onChange={(e) => setCreateProjDescription(e.target.value)}
-                  placeholder="Outline the scope of work, technical specifications, and expected civic impact..."
                   className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] p-3 text-sm text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3] focus:border-transparent"
                 />
+              </div>
+
+              {/* Project Image Upload */}
+              <div>
+                <label className="block text-xs font-semibold text-[#333333] mb-1">
+                  Project Image
+                </label>
+
+                {createProjImageUrl ? (
+                  <div className="relative rounded-[11px] overflow-hidden border border-[#e0e0e0] bg-[#fafafc]">
+                    <img
+                      src={createProjImageUrl}
+                      alt="Project preview"
+                      className="w-full h-44 object-cover"
+                    />
+                    <div className="absolute top-2.5 right-2.5 flex items-center gap-2">
+                      <label className="px-3 py-1.5 rounded-lg text-xs font-medium text-[#1d1d1f] bg-white/90 hover:bg-white border border-black/[0.10] shadow-xs cursor-pointer transition-colors">
+                        <span>Change</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          onChange={handleProjectImageSelect}
+                          className="hidden"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreateProjImageUrl('');
+                          setCreateProjImageError('');
+                        }}
+                        className="px-3 py-1.5 rounded-lg text-xs font-medium text-[#c4232d] bg-white/90 hover:bg-white border border-black/[0.10] shadow-xs cursor-pointer transition-colors"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <label className="flex flex-col items-center justify-center gap-1.5 w-full h-32 rounded-[11px] border border-dashed border-[#d0d0d5] bg-[#fafafc] hover:bg-[#f2f2f5] transition-colors cursor-pointer">
+                    <Upload className="w-5 h-5 text-[#7a7a7a]" strokeWidth={1.75} />
+                    <span className="text-xs font-medium text-[#1d1d1f]">
+                      Upload project photo
+                    </span>
+                    <span className="text-[11px] text-[#7a7a7a]">
+                      JPG, PNG, or WebP
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={handleProjectImageSelect}
+                      className="hidden"
+                    />
+                  </label>
+                )}
+
+                {createProjImageError && (
+                  <p className="text-xs text-[#c4232d] mt-1.5">{createProjImageError}</p>
+                )}
               </div>
 
               <div className="flex items-center justify-end gap-3 pt-3 border-t border-[#f0f0f2]">
@@ -4429,148 +5045,168 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
 
         {/* TAB 3: Appoint Contractor Module */}
         {activeTab === 'appoint-contractor' && (
-          <section className="bg-white rounded-[18px] p-6 sm:p-8 border border-[#e0e0e0] shadow-sm max-w-2xl mx-auto space-y-6">
-            <div>
-              <div className="flex items-center gap-2 mb-1">
-                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-[#eefaf3] text-[#156947] border border-[#cfeedd]">
-                  Contractor Assignment
-                </span>
-                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-[#f5f5f7] text-[#333333] border border-[#e0e0e0]">
-                  Preview ID: {dynamicContractorPreviewId}
-                </span>
+          <section className="bg-white rounded-2xl p-6 sm:p-8 border border-black/[0.08] shadow-[0_1px_2px_rgba(0,0,0,0.04)] max-w-2xl mx-auto space-y-6">
+            {/* Header */}
+            <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2 pb-5 border-b border-black/[0.06]">
+              <div className="space-y-1">
+                <h2 className="text-lg font-semibold text-[#1d1d1f]">
+                  Appoint contractor
+                </h2>
+                <p className="text-sm text-[#525252]">
+                  Assign a contractor to a Ward {userProfile?.wardNumber || '04'} project. Portal credentials are emailed automatically
+                </p>
               </div>
-              <h2 className="text-xl font-semibold text-[#1d1d1f] tracking-tight">
-                Appoint & Provision Civic Contractor
-              </h2>
-              <p className="text-xs text-[#7a7a7a] mt-1">
-                Assign a certified contractor to an infrastructure project. The system will create their account and dispatch credentials via Resend.
-              </p>
+              <div className="font-mono text-xs text-[#737373] tabular-nums whitespace-nowrap pt-0.5">
+                {dynamicContractorPreviewId}
+              </div>
             </div>
 
             {contractorSuccessData && (
-              <div className="p-4 bg-[#f0fbf5] border border-[#d1f2e0] rounded-[14px] text-xs text-[#156947] space-y-2">
-                <div className="flex items-center gap-2 font-semibold text-sm">
-                  <CheckCircle2 className="w-4 h-4 text-[#156947]" />
-                  <span>Contractor Successfully Appointed & Provisioned!</span>
+              <div className="p-4 bg-[#f4fbf7] border border-[#156947]/20 rounded-xl text-sm text-[#1d1d1f] space-y-3">
+                <div className="flex items-center gap-2 font-medium text-[#156947]">
+                  <CheckCircle2 className="w-4 h-4 flex-shrink-0" strokeWidth={1.75} />
+                  <span>Contractor appointed</span>
                 </div>
-                <div className="space-y-1 text-xs">
-                  <p><strong>Company:</strong> {contractorSuccessData.companyName}</p>
-                  <p><strong>Contractor ID:</strong> <span className="font-mono font-bold">{contractorSuccessData.contractorId}</span></p>
-                  <p><strong>Login Email:</strong> {contractorSuccessData.email}</p>
-                  <p className="text-[11px] text-[#15803d]">
-                    {contractorSuccessData.emailSent
-                      ? '✓ Onboarding email dispatched via Resend (strictly from "Nagar Yojana").'
-                      : 'Credentials updated. Note: verify SMTP or check backend logs if testing locally.'}
-                  </p>
-                </div>
-                <div className="pt-2">
+                <dl className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs pt-1">
+                  <div>
+                    <dt className="text-[#737373]">Company</dt>
+                    <dd className="font-medium text-[#1d1d1f] mt-0.5">{contractorSuccessData.companyName}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[#737373]">Registry ID</dt>
+                    <dd className="font-mono font-medium text-[#1d1d1f] tabular-nums mt-0.5">{contractorSuccessData.contractorId}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[#737373]">Login email</dt>
+                    <dd className="font-medium text-[#1d1d1f] mt-0.5 truncate">{contractorSuccessData.email}</dd>
+                  </div>
+                </dl>
+                <p className="text-xs text-[#525252]">
+                  {contractorSuccessData.emailSent
+                    ? 'Temporary login credentials have been emailed to the contractor.'
+                    : 'Contractor account created. Check server email configuration if testing locally.'}
+                </p>
+                <div className="pt-1">
                   <button
                     type="button"
                     onClick={() => setActiveTab('projects')}
-                    className="px-3.5 py-1.5 rounded-full text-xs font-semibold bg-[#156947] text-white hover:bg-[#0f4f35] transition-colors cursor-pointer"
+                    className="h-9 px-4 rounded-lg text-xs font-medium bg-[#156947] text-white hover:bg-[#105438] transition-colors duration-150 cursor-pointer"
                   >
-                    View Assigned Project
+                    View ward projects
                   </button>
                 </div>
               </div>
             )}
 
             {contractorError && (
-              <div className="p-3.5 bg-[#fff5f5] border border-[#ffd6d6] rounded-[11px] text-xs text-[#c4232d] flex items-center gap-2">
-                <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+              <div className="p-3 bg-[#fff5f5] border border-[#c4232d]/20 rounded-lg text-xs text-[#c4232d] flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 flex-shrink-0" strokeWidth={1.75} />
                 <span>{contractorError}</span>
               </div>
             )}
 
-            <form onSubmit={handleAppointContractor} className="space-y-4">
+            <form onSubmit={handleAppointContractor} className="space-y-5">
               <div>
-                <label className="block text-xs font-semibold text-[#333333] mb-1">
-                  Contractor / Company Name <span className="text-[#c4232d]">*</span>
+                <label
+                  htmlFor="appoint-contractor-name"
+                  className="block text-xs font-medium text-[#525252] mb-2"
+                >
+                  Company or contractor name <span className="text-[#c4232d]">*</span>
                 </label>
                 <input
+                  id="appoint-contractor-name"
                   type="text"
                   required
                   value={contractorName}
                   onChange={(e) => setContractorName(e.target.value)}
-                  placeholder="e.g. Shiva Construction Pvt. Ltd."
-                  className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] px-3.5 py-2.5 text-sm text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#156947] focus:border-transparent"
+                  className="w-full h-10 bg-[#fafafa] border border-black/[0.10] rounded-lg px-3 text-sm text-[#1d1d1f] focus:outline-none focus:bg-white focus:border-[#156947] focus:ring-2 focus:ring-[#156947]/15 transition-[border-color,background-color,box-shadow] duration-150"
                 />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-semibold text-[#333333] mb-1">
-                    Contractor Login Email <span className="text-[#c4232d]">*</span>
+                  <label
+                    htmlFor="appoint-contractor-email"
+                    className="block text-xs font-medium text-[#525252] mb-2"
+                  >
+                    Login email <span className="text-[#c4232d]">*</span>
                   </label>
                   <input
+                    id="appoint-contractor-email"
                     type="email"
                     required
                     value={contractorEmail}
                     onChange={(e) => setContractorEmail(e.target.value)}
-                    placeholder="contractor@example.com"
-                    className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] px-3.5 py-2.5 text-sm text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#156947] focus:border-transparent"
+                    className="w-full h-10 bg-[#fafafa] border border-black/[0.10] rounded-lg px-3 text-sm text-[#1d1d1f] focus:outline-none focus:bg-white focus:border-[#156947] focus:ring-2 focus:ring-[#156947]/15 transition-[border-color,background-color,box-shadow] duration-150"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-[#333333] mb-1">
-                    Contact Phone Number
+                  <label
+                    htmlFor="appoint-contractor-phone"
+                    className="block text-xs font-medium text-[#525252] mb-2"
+                  >
+                    Phone number
                   </label>
                   <input
+                    id="appoint-contractor-phone"
                     type="tel"
                     value={contractorPhone}
                     onChange={(e) => setContractorPhone(e.target.value)}
-                    placeholder="98XXXXXXXX"
-                    className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] px-3.5 py-2.5 text-sm text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#156947] focus:border-transparent"
+                    className="w-full h-10 bg-[#fafafa] border border-black/[0.10] rounded-lg px-3 text-sm text-[#1d1d1f] tabular-nums focus:outline-none focus:bg-white focus:border-[#156947] focus:ring-2 focus:ring-[#156947]/15 transition-[border-color,background-color,box-shadow] duration-150"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-[#333333] mb-1">
-                  Assign to Project <span className="text-[#c4232d]">*</span>
+                <label
+                  htmlFor="appoint-contractor-project"
+                  className="block text-xs font-medium text-[#525252] mb-2"
+                >
+                  Assigned project <span className="text-[#c4232d]">*</span>
                 </label>
                 <select
+                  id="appoint-contractor-project"
                   required
                   value={contractorProjectId}
                   onChange={(e) => setContractorProjectId(e.target.value)}
-                  className="w-full bg-[#fafafc] border border-[#e0e0e0] rounded-[11px] px-3.5 py-2.5 text-xs font-semibold text-[#1d1d1f] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#156947] focus:border-transparent cursor-pointer"
+                  className="w-full h-10 bg-[#fafafa] border border-black/[0.10] rounded-lg px-3 text-sm text-[#1d1d1f] focus:outline-none focus:bg-white focus:border-[#156947] focus:ring-2 focus:ring-[#156947]/15 transition-[border-color,background-color,box-shadow] duration-150 cursor-pointer"
                 >
-                  <option value="">-- Select Project in Ward {userProfile?.wardNumber || '04'} --</option>
+                  <option value="">
+                    {wardProjects.length > 0
+                      ? `Select a project in Ward ${userProfile?.wardNumber || '04'}`
+                      : `No projects in Ward ${userProfile?.wardNumber || '04'} yet`}
+                  </option>
                   {wardProjects.map((p) => (
                     <option key={p.id} value={String(p.id)}>
-                      {p.title} (Budget: NPR {p.budget} · Current: {p.contractor || 'Unassigned'})
+                      {p.title} — NPR {p.budget}
                     </option>
                   ))}
                 </select>
               </div>
 
-              <div className="p-3 bg-[#fffbeb] border border-[#fde68a] rounded-[11px] text-xs text-[#92400e] leading-relaxed">
-                <strong>Dynamic Email Dispatch:</strong> Upon appointment, a credential email will be dispatched to the contractor with sender strictly set to <em>"Nagar Yojana"</em> and subject <em>"Ward {userProfile?.wardNumber || '04'} | {'{Project Title}'} - Contractor Assignment"</em>.
-              </div>
-
-              <div className="flex items-center justify-end gap-3 pt-3 border-t border-[#f0f0f2]">
+              <div className="flex items-center justify-end gap-3 pt-5 border-t border-black/[0.06]">
                 <button
                   type="button"
                   onClick={() => setActiveTab('projects')}
-                  className="px-5 py-2 rounded-full text-xs font-semibold text-[#555555] bg-[#f5f5f7] hover:bg-[#ebebee] border border-[#e0e0e0] cursor-pointer"
+                  className="h-9 px-4 rounded-lg text-xs font-medium text-[#525252] bg-[#fafafa] hover:bg-[#f0f0f2] hover:text-[#1d1d1f] border border-black/[0.10] transition-colors duration-150 cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={contractorLoading}
-                  className="inline-flex items-center gap-1.5 px-6 py-2 rounded-full text-xs font-semibold text-white bg-[#156947] hover:bg-[#0f4f35] transition-colors cursor-pointer shadow-sm disabled:opacity-50"
+                  className="inline-flex items-center gap-2 h-9 px-4 rounded-lg text-xs font-medium text-white bg-[#156947] hover:bg-[#105438] active:scale-[0.98] transition-[background-color,transform] duration-150 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {contractorLoading ? (
                     <>
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                      <span>Provisioning Contractor...</span>
+                      <RefreshCw className="w-4 h-4 animate-spin" strokeWidth={1.75} />
+                      <span>Appointing...</span>
                     </>
                   ) : (
                     <>
-                      <Briefcase className="w-3.5 h-3.5" />
-                      <span>Appoint Contractor</span>
+                      <Briefcase className="w-4 h-4" strokeWidth={1.75} />
+                      <span>Appoint contractor</span>
                     </>
                   )}
                 </button>
@@ -4747,7 +5383,36 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
             )}
           </section>
         )}
+          </>
+        )}
       </main>
+
+      {/* Centered Blurred Confirmation & Notice Dialog */}
+      <ConfirmDialog
+        open={Boolean(actionDialog)}
+        mode={actionDialog?.mode}
+        tone={actionDialog?.tone}
+        title={actionDialog?.title}
+        subtitle={actionDialog?.subtitle}
+        message={actionDialog?.message}
+        detail={actionDialog?.detail}
+        confirmLabel={actionDialog?.confirmLabel}
+        cancelLabel={actionDialog?.cancelLabel}
+        loadingLabel={actionDialog?.loadingLabel}
+        loading={actionDialogLoading}
+        onConfirm={actionDialog?.onConfirm}
+        onClose={() => {
+          if (!actionDialogLoading) setActionDialog(null);
+        }}
+      />
+
+      {/* Mandatory First-Login Password Setup Modal (Ward Executives) */}
+      <FirstLoginPasswordModal
+        open={Boolean(currentUser && userProfile?.mustChangePassword)}
+        userEmail={currentUser?.email || userProfile?.email || ''}
+        userRole={userRole}
+        onSubmitPassword={handleCompleteFirstLoginPassword}
+      />
     </div>
   );
 }
