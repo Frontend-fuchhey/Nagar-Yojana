@@ -31,101 +31,57 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json());
+app.use(express.json({ limit: "2mb" }));
 
-// Verified civic infrastructure project dataset for Biratnagar Metropolitan City
-const projects = [
-  {
-    id: 1,
-    title: "Ward 04 Drainage Upgrade",
-    status: "ACTIVE",
-    location: "Chundevi Marg, Ward 4",
-    contractor: "Pragati Upabhokta Samiti",
-    description:
-      "Upgradation of existing drainage system to improve water flow and reduce flooding in the area.",
-    budget: "1,25,00,000",
-    progress: 65,
-    sector: "Roads & Drainage",
-    ward: "Ward 04",
-    featured: true,
-    date: "2081-11-15 (B.S.)",
-    dateLabel: "Started",
-    imageUrl:
-      "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRPVMH6dHGMIv-ZDQlBOplG_QdnaGymOA5idJdIrIlku8-TlEhAGIppPpj_&s=10",
-  },
-  {
-    id: 2,
-    title: "Ward 04 Deep Tube-Well & Distribution Network",
-    status: "COMPLETED",
-    location: "Maharajgunj, Ward 4",
-    contractor: "Himalayan Water Infra Ltd.",
-    description:
-      "Construction of deep tube-well and distribution network for clean and safe drinking water.",
-    budget: "95,00,000",
-    progress: 100,
-    sector: "Water & Sanitation",
-    ward: "Ward 04",
-    featured: false,
-    date: "2081-10-30 (B.S.)",
-    dateLabel: "Completed On",
-    imageUrl:
-      "https://images.unsplash.com/photo-1584467735871-8e85353a8413?q=80&w=800&auto=format&fit=crop",
-  },
-  {
-    id: 3,
-    title: "Ward 03 Ranibari Community Urban Park & Solar Lighting",
-    status: "COMPLETED",
-    location: "Ranibari Marg, Ward 3",
-    contractor: "Green Valley Infrastructure",
-    description:
-      "Development of green recreational urban park with solar street lighting and public amenities.",
-    budget: "85,50,000",
-    progress: 100,
-    sector: "Public Facilities",
-    ward: "Ward 03",
-    featured: false,
-    date: "2081-08-20 (B.S.)",
-    dateLabel: "Completed On",
-    imageUrl:
-      "https://images.unsplash.com/photo-1519331379826-f10be5486c6f?q=80&w=800&auto=format&fit=crop",
-  },
-];
+// Helper: normalize ward string/number for strict per-ward matching
+function extractWardNumber(project) {
+  if (project && project.wardNumber !== undefined && project.wardNumber !== null) {
+    const n = Number(project.wardNumber);
+    if (Number.isInteger(n) && n > 0) return n;
+  }
+  if (project && typeof project.ward === "string") {
+    const match = project.ward.match(/(\d+)/);
+    if (match) return Number(match[1]);
+  }
+  return null;
+}
 
-// GET /api/projects - Returns list of civic infrastructure projects with filter support
+// GET /api/projects - Returns list of civic infrastructure projects strictly from Firestore
 app.get("/api/projects", async (req, res) => {
   try {
     const rawWard = req.query.ward ? String(req.query.ward).trim() : "";
+    const rawWardNumber = req.query.wardNumber ? Number(req.query.wardNumber) : null;
     const rawStatus = req.query.status ? String(req.query.status).trim() : "";
     const rawSector = req.query.sector ? String(req.query.sector).trim() : "";
     const rawQ = req.query.q ? String(req.query.q).trim() : "";
 
-    let combined = [...projects];
+    const { adminDb } = require("./firebaseAdmin");
+    const firestoreSnap = await adminDb.collection("projects").get();
+    const allProjects = [];
+    firestoreSnap.forEach((doc) => {
+      allProjects.push({ id: doc.id, ...doc.data() });
+    });
 
-    // Merge real-time Firestore projects if available
-    try {
-      const { adminDb } = require("./firebaseAdmin");
-      const firestoreSnap = await adminDb.collection("projects").get();
-      if (!firestoreSnap.empty) {
-        const firestoreList = [];
-        firestoreSnap.forEach((doc) => {
-          firestoreList.push(doc.data());
-        });
-        const firestoreIds = new Set(firestoreList.map((p) => String(p.id)));
-        combined = [
-          ...firestoreList,
-          ...projects.filter((p) => !firestoreIds.has(String(p.id))),
-        ];
-      }
-    } catch (dbErr) {
-      // Fallback to in-memory dataset
-    }
+    // Sort newest first
+    allProjects.sort((a, b) => {
+      const timeA = a.createdAt ? new Date(a.createdAt).getTime() : Number(a.id) || 0;
+      const timeB = b.createdAt ? new Date(b.createdAt).getTime() : Number(b.id) || 0;
+      return timeB - timeA;
+    });
 
-    let filtered = combined;
+    let filtered = allProjects;
 
-    if (rawWard && rawWard.toLowerCase() !== "all") {
-      filtered = filtered.filter(
-        (p) => p.ward && p.ward.toLowerCase() === rawWard.toLowerCase()
-      );
+    if (rawWardNumber && Number.isInteger(rawWardNumber)) {
+      filtered = filtered.filter((p) => extractWardNumber(p) === rawWardNumber);
+    } else if (rawWard && rawWard.toLowerCase() !== "all") {
+      const requestedNumMatch = rawWard.match(/(\d+)/);
+      const requestedNum = requestedNumMatch ? Number(requestedNumMatch[1]) : null;
+      filtered = filtered.filter((p) => {
+        if (requestedNum !== null) {
+          return extractWardNumber(p) === requestedNum;
+        }
+        return p.ward && p.ward.toLowerCase() === rawWard.toLowerCase();
+      });
     }
 
     if (rawStatus && rawStatus.toLowerCase() !== "all") {
@@ -155,152 +111,149 @@ app.get("/api/projects", async (req, res) => {
 
     res.json(filtered);
   } catch (error) {
+    console.error("[Server] Error retrieving projects from Firestore:", error);
     res
       .status(500)
       .json({ error: "Internal server error while retrieving projects." });
   }
 });
 
-// In-memory grievances store for Biratnagar Wards
-let grievances = [
-  {
-    id: "GRV-101",
-    projectId: 1,
-    projectTitle: "Ward 04 Drainage Upgrade",
-    ward: "Ward 04",
-    wardNumber: 4,
-    name: "Santosh Karki",
-    phone: "9842012345",
-    issueType: "Construction Delay",
-    description: "Drain excavation left open without gravel backfill near Chundevi Chowk for 2 weeks.",
-    status: "OPEN",
-    createdAt: new Date(Date.now() - 86400000 * 2).toISOString()
-  },
-  {
-    id: "GRV-102",
-    projectId: 1,
-    projectTitle: "Ward 04 Drainage Upgrade",
-    ward: "Ward 04",
-    wardNumber: 4,
-    name: "Anita Pokharel",
-    phone: "9812345678",
-    issueType: "Quality of Materials",
-    description: "Pipes delivered appear damaged on edges before pipe-laying.",
-    status: "INVESTIGATING",
-    createdAt: new Date(Date.now() - 86400000).toISOString()
-  }
-];
-
 // PUT /api/projects/:id - Update project progress and status (Staff / Ward Exec / Contractor / Admin)
 app.put("/api/projects/:id", verifyToken, requireWardExecOrContractor, async (req, res) => {
   try {
     const { id } = req.params;
-    const { progress, status, remarks } = req.body;
-    const project = projects.find((p) => String(p.id) === String(id));
-
-    // Also check Firestore
-    let fsProject = null;
+    const { progress, status, remarks, imageUrl } = req.body;
     const { adminDb } = require("./firebaseAdmin");
     const docRef = adminDb.collection("projects").doc(String(id));
-    try {
-      const snap = await docRef.get();
-      if (snap.exists) fsProject = snap.data();
-    } catch (e) {}
+    const snap = await docRef.get();
 
-    const targetProject = fsProject || project;
-    if (!targetProject) {
+    if (!snap.exists) {
       return res.status(404).json({ error: "Project not found" });
     }
 
-    // Role check: Contractor can only update their assigned project
+    const targetProject = snap.data();
+
+    // Role check: Contractor can only update their assigned project and must attach a progress photo
     if (req.user.role === "CONTRACTOR") {
-      const isAssigned = (targetProject.contractorId && targetProject.contractorId === req.user.uid) ||
-                         (targetProject.contractorEmail && targetProject.contractorEmail === req.user.email);
+      const isAssigned =
+        (targetProject.contractorId && targetProject.contractorId === req.user.uid) ||
+        (targetProject.contractorEmail && targetProject.contractorEmail === req.user.email);
       if (!isAssigned) {
         return res.status(403).json({ error: "Forbidden: You are not assigned to this project." });
+      }
+      if (!imageUrl || typeof imageUrl !== "string" || !imageUrl.trim()) {
+        return res.status(400).json({ error: "A site progress photo is required to save milestone progress." });
+      }
+    } else if (req.user.role === "WARD_EXEC") {
+      const projWard = extractWardNumber(targetProject);
+      if (projWard && Number(req.user.wardNumber) !== projWard) {
+        return res.status(403).json({ error: "Forbidden: You can only update projects in your assigned ward." });
       }
     }
 
     const updates = { updatedAt: new Date().toISOString() };
     if (progress !== undefined) {
-      const numProg = Math.min(100, Math.max(0, Number(progress)));
-      updates.progress = numProg;
-      if (project) project.progress = numProg;
+      updates.progress = Math.min(100, Math.max(0, Number(progress)));
     }
     if (status) {
-      const upperStatus = String(status).toUpperCase();
-      updates.status = upperStatus;
-      if (project) project.status = upperStatus;
+      updates.status = String(status).toUpperCase();
     }
     if (remarks !== undefined) {
       updates.contractorRemarks = String(remarks);
-      if (project) project.contractorRemarks = String(remarks);
+    }
+    if (typeof imageUrl === "string" && imageUrl.trim()) {
+      const trimmedImg = imageUrl.trim();
+      const isHttpUrl = /^https?:\/\/.+/i.test(trimmedImg);
+      const isDataImage = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmedImg);
+      if (!isHttpUrl && !isDataImage) {
+        return res.status(400).json({ error: "Invalid progress image format. Please upload JPG, PNG, or WebP." });
+      }
+      if (trimmedImg.length > 750000) {
+        return res.status(400).json({ error: "Progress photo is too large. Please choose a smaller image." });
+      }
+      updates.imageUrl = trimmedImg;
+      updates.lastProgressPhotoAt = new Date().toISOString();
     }
 
-    try {
-      await docRef.set(updates, { merge: true });
-    } catch (dbErr) {
-      console.warn("Firestore project update warning:", dbErr.message);
-    }
+    await docRef.set(updates, { merge: true });
 
     res.json({ message: "Project updated successfully", project: { ...targetProject, ...updates } });
   } catch (err) {
+    console.error("[Server] Error updating project:", err);
     res.status(500).json({ error: "Failed to update project" });
   }
 });
 
-// GET /api/grievances - Retrieve grievances (Staff / Ward Exec / Admin only)
-app.get("/api/grievances", verifyToken, requireWardExec, (req, res) => {
+// GET /api/grievances - Retrieve grievances from Firestore (Staff / Ward Exec / Admin only)
+app.get("/api/grievances", verifyToken, requireWardExec, async (req, res) => {
   try {
-    const wardNumber = req.query.wardNumber ? Number(req.query.wardNumber) : null;
-    let list = [...grievances];
-    if (wardNumber) {
-      list = list.filter((g) => g.wardNumber === wardNumber);
+    const { adminDb } = require("./firebaseAdmin");
+    const requestedWard = req.query.wardNumber ? Number(req.query.wardNumber) : null;
+    const effectiveWard =
+      req.user.role === "SUPER_ADMIN" ? requestedWard : Number(req.user.wardNumber) || requestedWard;
+
+    let q = adminDb.collection("grievances");
+    if (effectiveWard) {
+      q = q.where("wardNumber", "==", effectiveWard);
     }
+    const snap = await q.get();
+    const list = [];
+    snap.forEach((doc) => list.push({ id: doc.id, ...doc.data() }));
+    list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
     res.json(list);
   } catch (err) {
+    console.error("[Server] Error fetching grievances:", err);
     res.status(500).json({ error: "Failed to fetch grievances" });
   }
 });
 
-// POST /api/grievances - Submit new citizen grievance
-app.post("/api/grievances", (req, res) => {
+// POST /api/grievances - Submit new citizen grievance and persist to Firestore
+app.post("/api/grievances", async (req, res) => {
   try {
+    const { adminDb } = require("./firebaseAdmin");
     const { projectId, projectTitle, ward, wardNumber, name, phone, issueType, description } = req.body;
+    const parsedWardNum =
+      Number(wardNumber) ||
+      (typeof ward === "string" && ward.match(/(\d+)/) ? Number(ward.match(/(\d+)/)[1]) : null);
+    const id = `GRV-${Date.now().toString().slice(-6)}`;
     const newGrievance = {
-      id: `GRV-${Date.now().toString().slice(-4)}`,
-      projectId: Number(projectId) || null,
+      id,
+      projectId: projectId ? String(projectId) : null,
       projectTitle: projectTitle || "Civic Project",
-      ward: ward || `Ward ${wardNumber || "04"}`,
-      wardNumber: Number(wardNumber) || 4,
+      ward: ward || (parsedWardNum ? `Ward ${parsedWardNum < 10 ? "0" + parsedWardNum : parsedWardNum}` : "General"),
+      wardNumber: parsedWardNum,
       name: name || "Anonymous Citizen",
       phone: phone || "N/A",
       issueType: issueType || "General Issue",
       description: description || "",
       status: "OPEN",
-      createdAt: new Date().toISOString()
+      createdAt: new Date().toISOString(),
     };
-    grievances.unshift(newGrievance);
+    await adminDb.collection("grievances").doc(id).set(newGrievance);
     res.status(201).json(newGrievance);
   } catch (err) {
+    console.error("[Server] Error registering grievance:", err);
     res.status(500).json({ error: "Failed to register grievance" });
   }
 });
 
-// PATCH /api/grievances/:id/status - Update grievance status (Staff / Ward Exec / Admin only)
-app.patch("/api/grievances/:id/status", verifyToken, requireWardExec, (req, res) => {
+// PATCH /api/grievances/:id/status - Update grievance status in Firestore (Staff / Ward Exec / Admin only)
+app.patch("/api/grievances/:id/status", verifyToken, requireWardExec, async (req, res) => {
   try {
+    const { adminDb } = require("./firebaseAdmin");
     const { id } = req.params;
     const { status } = req.body;
-    const grv = grievances.find((g) => g.id === id);
-    if (!grv) {
+    const docRef = adminDb.collection("grievances").doc(String(id));
+    const snap = await docRef.get();
+    if (!snap.exists) {
       return res.status(404).json({ error: "Grievance not found" });
     }
-    if (status) {
-      grv.status = String(status).toUpperCase();
-    }
-    res.json({ message: "Grievance status updated", grievance: grv });
+    const grv = snap.data();
+    const updatedStatus = status ? String(status).toUpperCase() : grv.status;
+    await docRef.set({ status: updatedStatus, updatedAt: new Date().toISOString() }, { merge: true });
+    res.json({ message: "Grievance status updated", grievance: { ...grv, status: updatedStatus } });
   } catch (err) {
+    console.error("[Server] Error updating grievance status:", err);
     res.status(500).json({ error: "Failed to update grievance status" });
   }
 });
