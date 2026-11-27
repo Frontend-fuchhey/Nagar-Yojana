@@ -898,4 +898,128 @@ router.delete("/admins/:uid", verifyToken, requireSuperAdmin, async (req, res) =
   }
 });
 
+/**
+ * DELETE /api/admin/users/:uid
+ * Super Admin only: permanently deletes a user account from Firebase Authentication,
+ * Firestore (`users` collection, including stray docs by email), and `loginLockouts`.
+ */
+router.delete("/users/:uid", verifyToken, requireSuperAdmin, async (req, res) => {
+  try {
+    const { uid } = req.params;
+    if (!uid) {
+      return res.status(400).json({ error: "User UID is required." });
+    }
+
+    const userDocRef = adminDb.collection("users").doc(uid);
+    const userSnap = await userDocRef.get();
+    const userData = userSnap.exists ? userSnap.data() : null;
+
+    let authRecordByUid = null;
+    try {
+      authRecordByUid = await adminAuth.getUser(uid);
+    } catch (e) {
+      if (e.code !== "auth/user-not-found") {
+        console.warn("[AdminRoutes] getUser warning during delete:", e.message);
+      }
+    }
+
+    const emailToClean = (
+      userData?.email ||
+      authRecordByUid?.email ||
+      req.query?.email ||
+      req.body?.email ||
+      ""
+    )
+      .toLowerCase()
+      .trim();
+
+    // Disallow self-deletion
+    const requesterEmail = (req.user?.email || "").toLowerCase().trim();
+    if (
+      (req.user && req.user.uid === uid) ||
+      (emailToClean && requesterEmail && emailToClean === requesterEmail)
+    ) {
+      return res.status(400).json({
+        error: "Security restriction: You cannot delete your own account.",
+      });
+    }
+
+    // Guard: Prevent deleting the sole remaining Super Admin
+    const isTargetSuperAdmin =
+      userData?.role === "SUPER_ADMIN" ||
+      authRecordByUid?.customClaims?.role === "SUPER_ADMIN";
+    if (isTargetSuperAdmin) {
+      const superAdminSnap = await adminDb
+        .collection("users")
+        .where("role", "==", "SUPER_ADMIN")
+        .get();
+      if (superAdminSnap.size <= 1) {
+        return res.status(400).json({
+          error: "Security restriction: Cannot delete the sole remaining Super Administrator.",
+        });
+      }
+    }
+
+    // 1. Delete from Firebase Auth by UID
+    try {
+      await adminAuth.deleteUser(uid);
+    } catch (authErr) {
+      if (authErr.code !== "auth/user-not-found") {
+        console.warn("[AdminRoutes] Auth delete warning for user:", authErr.message);
+      }
+    }
+
+    // 1b. Also ensure no Firebase Auth record remains for this email
+    if (emailToClean) {
+      try {
+        const authByEmail = await adminAuth.getUserByEmail(emailToClean);
+        if (authByEmail && authByEmail.uid) {
+          await adminAuth.deleteUser(authByEmail.uid);
+        }
+      } catch (e) {
+        // auth/user-not-found is expected
+      }
+    }
+
+    // 2. Delete primary Firestore user document
+    await userDocRef.delete().catch(() => {});
+
+    // 2b. Purge any stray Firestore `users` documents matching this email
+    if (emailToClean) {
+      try {
+        const strayDocs = await adminDb
+          .collection("users")
+          .where("email", "==", emailToClean)
+          .get();
+        if (!strayDocs.empty) {
+          const batch = adminDb.batch();
+          strayDocs.forEach((d) => batch.delete(d.ref));
+          await batch.commit();
+        }
+      } catch (e) {
+        console.warn("[AdminRoutes] Warning cleaning stray Firestore user docs:", e.message);
+      }
+    }
+
+    // 3. Clean up any login lockout document for this email
+    if (emailToClean) {
+      await adminDb.collection("loginLockouts").doc(emailToClean).delete().catch(() => {});
+    }
+
+    return res.json({
+      success: true,
+      deleted: true,
+      uid,
+      email: emailToClean || null,
+      message: "User account permanently deleted from authentication and database.",
+    });
+  } catch (error) {
+    console.error("[AdminRoutes] Error deleting user account:", error);
+    return res.status(500).json({
+      error: "Failed to delete user account.",
+      details: error.message,
+    });
+  }
+});
+
 module.exports = router;
