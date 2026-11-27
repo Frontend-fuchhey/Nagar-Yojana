@@ -1,7 +1,8 @@
-import React from 'react';
-import { MapPin, User, Coins, Calendar, Flag, Star } from 'lucide-react';
+import React, { useState } from 'react';
+import { MapPin, User, Coins, Calendar, Flag, Star, Building2 } from 'lucide-react';
 
 export default function ProjectCard({ project, onReportIssue }) {
+  const [imgFailed, setImgFailed] = useState(false);
   const {
     id,
     title,
@@ -14,6 +15,8 @@ export default function ProjectCard({ project, onReportIssue }) {
     imageUrl,
     ward,
     featured,
+    startDate,
+    endDate,
     date,
     dateLabel,
   } = project;
@@ -68,18 +71,23 @@ export default function ProjectCard({ project, onReportIssue }) {
     <article className="bg-white rounded-[18px] border border-[#e0e0e0] p-5 sm:p-6 transition-colors hover:border-[#c8c8cc]">
       <div className="flex flex-col lg:flex-row gap-5 lg:gap-7 items-start">
         {/* Column 1: Image with Optional Featured Badge */}
-        <div className="w-full sm:w-64 lg:w-72 h-44 sm:h-48 relative rounded-[12px] overflow-hidden flex-shrink-0 bg-[#f5f5f7]">
-          <img
-            src={imageUrl}
-            alt={displayTitle}
-            className="w-full h-full object-cover"
-            loading="lazy"
-            onError={(e) => {
-              e.target.onerror = null;
-              e.target.src =
-                'https://images.unsplash.com/photo-1541888087405-eb81f8fce0ec?q=80&w=800&auto=format&fit=crop';
-            }}
-          />
+        <div className="w-full sm:w-64 lg:w-72 h-44 sm:h-48 relative rounded-[12px] overflow-hidden flex-shrink-0 bg-[#f5f5f7] border border-black/[0.06]">
+          {imageUrl && !imgFailed ? (
+            <img
+              src={imageUrl}
+              alt={displayTitle}
+              className="w-full h-full object-cover"
+              loading="lazy"
+              onError={() => setImgFailed(true)}
+            />
+          ) : (
+            <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-[#737373] bg-[#f5f5f7]">
+              <Building2 className="w-7 h-7 text-[#a1a1aa]" strokeWidth={1.5} />
+              <span className="text-[11px] font-medium text-[#737373]">
+                {displayWard || 'Municipal Project'}
+              </span>
+            </div>
+          )}
           {featured && (
             <div className="absolute top-3 left-3 bg-white/80 backdrop-blur-md text-[#1d1d1f] text-[11px] font-semibold px-2.5 py-1 rounded-full inline-flex items-center gap-1">
               <Star className="w-3 h-3 fill-current text-amber-500" />

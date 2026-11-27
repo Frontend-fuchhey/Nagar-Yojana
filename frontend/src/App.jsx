@@ -8,64 +8,6 @@ import StaffPortal from './components/StaffPortal';
 import { getInitialLanguage } from './utils/translator';
 import { API_BASE_URL } from './apiConfig';
 
-// Initial verified civic infrastructure projects for Biratnagar Metropolitan City
-const DEFAULT_PROJECTS = [
-  {
-    id: 1,
-    title: 'Ward 04 Drainage Upgrade',
-    status: 'ACTIVE',
-    location: 'Chundevi Marg, Ward 4',
-    contractor: 'Pragati Upabhokta Samiti',
-    description:
-      'Upgradation of existing drainage system to improve water flow and reduce flooding in the area.',
-    budget: '1,25,00,000',
-    progress: 65,
-    sector: 'Roads & Drainage',
-    ward: 'Ward 04',
-    featured: true,
-    date: '2081-11-15 (B.S.)',
-    dateLabel: 'Started',
-    imageUrl:
-      'https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRPVMH6dHGMIv-ZDQlBOplG_QdnaGymOA5idJdIrIlku8-TlEhAGIppPpj_&s=10',
-  },
-  {
-    id: 2,
-    title: 'Ward 04 Deep Tube-Well & Distribution Network',
-    status: 'COMPLETED',
-    location: 'Maharajgunj, Ward 4',
-    contractor: 'Himalayan Water Infra Ltd.',
-    description:
-      'Construction of deep tube-well and distribution network for clean and safe drinking water.',
-    budget: '95,00,000',
-    progress: 100,
-    sector: 'Water & Sanitation',
-    ward: 'Ward 04',
-    featured: false,
-    date: '2081-10-30 (B.S.)',
-    dateLabel: 'Completed On',
-    imageUrl:
-      'https://images.unsplash.com/photo-1584467735871-8e85353a8413?q=80&w=800&auto=format&fit=crop',
-  },
-  {
-    id: 3,
-    title: 'Ward 03 Ranibari Community Urban Park & Solar Lighting',
-    status: 'COMPLETED',
-    location: 'Ranibari Marg, Ward 3',
-    contractor: 'Green Valley Infrastructure',
-    description:
-      'Development of green recreational urban park with solar street lighting and public amenities.',
-    budget: '85,50,000',
-    progress: 100,
-    sector: 'Public Facilities',
-    ward: 'Ward 03',
-    featured: false,
-    date: '2081-08-20 (B.S.)',
-    dateLabel: 'Completed On',
-    imageUrl:
-      'https://images.unsplash.com/photo-1519331379826-f10be5486c6f?q=80&w=800&auto=format&fit=crop',
-  },
-];
-
 export default function App() {
   // Language state: 'en' (English) or 'ne' (नेपाली)
   const [language, setLanguage] = useState(() => getInitialLanguage());
@@ -74,8 +16,8 @@ export default function App() {
     setLanguage(lang);
   };
 
-  // Projects state initialized with default projects as initial or fallback data
-  const [projects, setProjects] = useState(DEFAULT_PROJECTS);
+  // Projects state loaded strictly from backend/Firestore database
+  const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -150,7 +92,7 @@ export default function App() {
       }
 
       const data = await response.json();
-      if (Array.isArray(data) && data.length > 0) {
+      if (Array.isArray(data)) {
         setProjects(data);
       }
     } catch (err) {
@@ -299,7 +241,7 @@ export default function App() {
                 href="https://shrawankarki.com.np"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="font-semibold text-slate-800 hover:text-[#156947] underline underline-offset-2 transition-colors"
+                className="font-semibold text-orange-600 hover:text-orange-700 underline underline-offset-2 transition-colors"
               >
                 shrawankarki.com.np
               </a>
