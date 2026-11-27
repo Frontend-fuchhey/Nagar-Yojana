@@ -1,5 +1,5 @@
 const express = require("express");
-const { admin, adminDb } = require("../firebaseAdmin");
+const { admin, adminAuth, adminDb } = require("../firebaseAdmin");
 const { verifyToken } = require("../middleware/authMiddleware");
 
 const router = express.Router();
@@ -162,6 +162,117 @@ router.get("/system-status", async (req, res) => {
   } catch (err) {
     console.warn("[auth] system-status check fallback:", err.message);
     return res.json({ systemActive: true, maintenanceMode: false });
+  }
+});
+
+function validateStrongPassword(rawPassword) {
+  const cleanPassword = (typeof rawPassword === "string" ? rawPassword : "")
+    .trim()
+    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, "");
+
+  if (cleanPassword.length < 6 || cleanPassword.length > 128) {
+    return { error: "New password must be between 6 and 128 characters." };
+  }
+
+  if (
+    !/[A-Z]/.test(cleanPassword) ||
+    !/[a-z]/.test(cleanPassword) ||
+    !/\d/.test(cleanPassword) ||
+    !/[^A-Za-z0-9\s]/.test(cleanPassword)
+  ) {
+    return {
+      error: "New password must contain capital and small letters, a number, and a symbol.",
+    };
+  }
+
+  return { password: cleanPassword };
+}
+
+/**
+ * POST /api/auth/complete-first-login-password
+ * Authenticated: updates the signed-in user's password in Firebase Auth
+ * ONLY when `mustChangePassword === true` in Firestore, then clears the flag.
+ */
+router.post("/complete-first-login-password", rateLimit, verifyToken, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const userDocSnap = await adminDb.collection("users").doc(uid).get();
+    if (!userDocSnap.exists || userDocSnap.data()?.mustChangePassword !== true) {
+      return res.status(403).json({
+        error: "Password update requires confirming your current password from your profile.",
+      });
+    }
+
+    const check = validateStrongPassword(req.body.newPassword);
+    if (check.error) {
+      return res.status(400).json({ error: check.error });
+    }
+
+    await adminAuth.updateUser(uid, { password: check.password });
+
+    await adminDb.collection("users").doc(uid).set(
+      {
+        mustChangePassword: false,
+        passwordUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    return res.json({
+      success: true,
+      message: "Password updated successfully.",
+    });
+  } catch (err) {
+    console.error("[auth] complete-first-login-password error:", err.message);
+    return res.status(500).json({
+      error: "Failed to update password. Please try again.",
+    });
+  }
+});
+
+/**
+ * POST /api/auth/change-password
+ * Authenticated: requires recent re-authentication with the user's current password
+ * (enforced via Firebase ID token `auth_time`), updates Firebase Auth securely,
+ * and records `passwordUpdatedAt` in Firestore. No password is ever stored in Firestore.
+ */
+router.post("/change-password", rateLimit, verifyToken, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const authTimeSec = Number(req.user.auth_time || 0);
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // Enforce that the user just re-authenticated with their current password (within 2 minutes)
+    if (!authTimeSec || nowSec - authTimeSec > 120) {
+      return res.status(401).json({
+        error: "Please verify your current password before updating to a new password.",
+      });
+    }
+
+    const check = validateStrongPassword(req.body.newPassword);
+    if (check.error) {
+      return res.status(400).json({ error: check.error });
+    }
+
+    await adminAuth.updateUser(uid, { password: check.password });
+
+    await adminDb.collection("users").doc(uid).set(
+      {
+        mustChangePassword: false,
+        passwordUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    return res.json({
+      success: true,
+      message: "Password updated successfully.",
+    });
+  } catch (err) {
+    console.error("[auth] change-password error:", err.message);
+    return res.status(500).json({
+      error: "Failed to update password. Please try again.",
+    });
   }
 });
 
