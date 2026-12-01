@@ -1,12 +1,23 @@
 const express = require("express");
-const { admin, adminAuth, adminDb } = require("../firebaseAdmin");
+const { query, withTransaction } = require("../db");
 const { verifyToken } = require("../middleware/authMiddleware");
+const { userToApi } = require("../db/mappers");
+const {
+  hashPassword,
+  verifyPassword,
+  signSessionToken,
+  decodeResetTokenUid,
+  verifyResetToken,
+  signResetToken,
+  validateStrongPassword,
+  normalizeEmail,
+} = require("../utils/authHelper");
+const { sendPasswordResetEmailService } = require("../services/emailService");
 
 const router = express.Router();
 
 const MAX_ATTEMPTS = 3;
 const LOCK_DURATION_MS = 24 * 60 * 60 * 1000; // 24 hours
-const COLLECTION = "loginLockouts";
 
 // ---------------------------------------------------------------------------
 // Basic per-IP rate limiting (in-memory) to reduce abuse of unauthenticated routes
@@ -38,25 +49,12 @@ setInterval(() => {
 }, RATE_WINDOW_MS).unref();
 
 // ---------------------------------------------------------------------------
-// Helpers
+// Lockout helpers (login_lockouts table)
 // ---------------------------------------------------------------------------
-function normalizeEmail(raw) {
-  if (typeof raw !== "string") return null;
-  const email = raw.trim().toLowerCase();
-  if (!/^[^\s@/]+@[^\s@/]+\.[^\s@/]+$/.test(email) || email.length > 254) return null;
-  return email;
-}
-
-function toMillis(value) {
-  if (!value) return null;
-  if (typeof value.toMillis === "function") return value.toMillis();
-  return Number(value) || null;
-}
-
-function summarize(data) {
-  const lockedUntilMs = toMillis(data && data.lockedUntil);
+function summarize(row) {
+  const lockedUntilMs = row && row.locked_until ? new Date(row.locked_until).getTime() : null;
   const locked = !!lockedUntilMs && lockedUntilMs > Date.now();
-  const attempts = locked ? MAX_ATTEMPTS : Math.min((data && data.failedAttempts) || 0, MAX_ATTEMPTS);
+  const attempts = locked ? MAX_ATTEMPTS : Math.min((row && row.failed_attempts) || 0, MAX_ATTEMPTS);
   return {
     locked,
     lockedUntil: locked ? lockedUntilMs : null,
@@ -64,6 +62,210 @@ function summarize(data) {
     remainingAttempts: locked ? 0 : Math.max(0, MAX_ATTEMPTS - attempts),
   };
 }
+
+async function getLockout(email) {
+  const { rows } = await query("SELECT * FROM login_lockouts WHERE email = $1", [email]);
+  return summarize(rows[0] || null);
+}
+
+/** Records one failed sign-in. The 3rd failure locks the email for 24 hours. */
+async function recordFailure(email) {
+  return withTransaction(async (client) => {
+    // Serialize concurrent failures for the same email.
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [email]);
+    const { rows } = await client.query("SELECT * FROM login_lockouts WHERE email = $1", [email]);
+    const current = rows[0] || null;
+    const state = summarize(current);
+
+    // Already locked: do not extend or increment.
+    if (state.locked) return state;
+
+    // A previous lock that has expired starts a fresh count.
+    const expired = current && current.locked_until && new Date(current.locked_until).getTime() <= Date.now();
+    const previous = expired ? 0 : (current && current.failed_attempts) || 0;
+    const failedAttempts = previous + 1;
+    const lockedUntil = failedAttempts >= MAX_ATTEMPTS ? new Date(Date.now() + LOCK_DURATION_MS) : null;
+
+    const { rows: saved } = await client.query(
+      `INSERT INTO login_lockouts (email, failed_attempts, locked_until, last_failed_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (email) DO UPDATE
+         SET failed_attempts = EXCLUDED.failed_attempts,
+             locked_until    = EXCLUDED.locked_until,
+             last_failed_at  = EXCLUDED.last_failed_at
+       RETURNING *`,
+      [email, failedAttempts, lockedUntil]
+    );
+    return summarize(saved[0]);
+  });
+}
+
+const clearFailures = (email) => query("DELETE FROM login_lockouts WHERE email = $1", [email]);
+
+// ---------------------------------------------------------------------------
+// Session endpoints (sign-in, profile, password reset)
+// ---------------------------------------------------------------------------
+
+/**
+ * POST /api/auth/login  { email, password }
+ * Verifies the bcrypt password, enforces the 3-strike / 24h lockout, and returns
+ * { token, user }. Failures return { code, ...lockoutStatus } so the client can
+ * show remaining attempts.
+ */
+router.post("/login", rateLimit, async (req, res) => {
+  try {
+    const email = normalizeEmail(req.body.email);
+    const password = (typeof req.body.password === "string" ? req.body.password : "")
+      .trim()
+      .replace(/[​-‍﻿ ]/g, "");
+    if (!email || !password) {
+      return res.status(400).json({ code: "auth/invalid-credential", error: "Email and password are required." });
+    }
+
+    const lock = await getLockout(email);
+    if (lock.locked) {
+      return res.status(423).json({ code: "auth/account-locked", error: "Account locked.", ...lock });
+    }
+
+    const { rows } = await query("SELECT * FROM users WHERE LOWER(email) = $1", [email]);
+    const user = rows[0];
+    const ok = user ? await verifyPassword(password, user.password_hash) : false;
+
+    if (!ok) {
+      const status = await recordFailure(email);
+      return res.status(401).json({
+        code: status.locked ? "auth/account-locked" : "auth/invalid-credential",
+        error: "Incorrect email or password.",
+        ...status,
+      });
+    }
+
+    if (user.is_active === false) {
+      return res.status(403).json({ code: "auth/user-disabled", error: "This account has been deactivated." });
+    }
+
+    await clearFailures(email);
+    const { rows: updated } = await query(
+      "UPDATE users SET last_login_at = NOW() WHERE uid = $1 RETURNING *",
+      [user.uid]
+    );
+
+    return res.json({
+      token: signSessionToken(updated[0], updated[0].last_login_at.getTime()),
+      user: userToApi(updated[0]),
+    });
+  } catch (err) {
+    console.error("[auth] login error:", err.message);
+    return res.status(500).json({ error: "Could not sign in. Please try again." });
+  }
+});
+
+/**
+ * GET /api/auth/me
+ * Returns the signed-in user's profile.
+ */
+router.get("/me", verifyToken, async (req, res) => {
+  try {
+    const { rows } = await query("SELECT * FROM users WHERE uid = $1", [req.user.uid]);
+    if (!rows[0]) return res.status(404).json({ error: "Profile not found." });
+    return res.json({ user: userToApi(rows[0]) });
+  } catch (err) {
+    console.error("[auth] me error:", err.message);
+    return res.status(500).json({ error: "Could not load profile." });
+  }
+});
+
+/**
+ * POST /api/auth/verify-password  { password }
+ * Authenticated re-authentication: checks the current password and returns a fresh
+ * session token (new auth_time), used before sensitive changes such as change-password.
+ * Does not count toward the sign-in lockout.
+ */
+router.post("/verify-password", rateLimit, verifyToken, async (req, res) => {
+  try {
+    const password = (typeof req.body.password === "string" ? req.body.password : "")
+      .trim()
+      .replace(/[​-‍﻿ ]/g, "");
+    const { rows } = await query("SELECT *, NOW() AS db_now FROM users WHERE uid = $1", [req.user.uid]);
+    const ok = rows[0] ? await verifyPassword(password, rows[0].password_hash) : false;
+    if (!ok) {
+      return res.status(401).json({ code: "auth/wrong-password", error: "Current password is incorrect." });
+    }
+    return res.json({ token: signSessionToken(rows[0], rows[0].db_now.getTime()), user: userToApi(rows[0]) });
+  } catch (err) {
+    console.error("[auth] verify-password error:", err.message);
+    return res.status(500).json({ error: "Could not verify password." });
+  }
+});
+
+/**
+ * POST /api/auth/request-password-reset  { email }
+ * Public "forgot password": emails a reset link if the account exists.
+ * Always answers 200 so it cannot be used to discover accounts.
+ */
+router.post("/request-password-reset", rateLimit, async (req, res) => {
+  const email = normalizeEmail(req.body.email);
+  if (!email) return res.status(400).json({ error: "A valid email is required." });
+  try {
+    const { rows } = await query("SELECT * FROM users WHERE LOWER(email) = $1", [email]);
+    if (rows[0]) {
+      const resetLink = buildResetLink(signResetToken(rows[0]));
+      await sendPasswordResetEmailService({
+        email,
+        name: rows[0].full_name || rows[0].company_name || email.split("@")[0],
+        resetLink,
+      }).catch((e) => console.warn("[auth] reset email warning:", e.message));
+    }
+  } catch (err) {
+    console.error("[auth] request-password-reset error:", err.message);
+  }
+  return res.json({ success: true });
+});
+
+/**
+ * POST /api/auth/reset-password  { token, newPassword }
+ * Completes a reset started from an emailed link.
+ */
+router.post("/reset-password", rateLimit, async (req, res) => {
+  try {
+    const token = typeof req.body.token === "string" ? req.body.token.trim() : "";
+    const uid = token ? decodeResetTokenUid(token) : null;
+    if (!uid) return res.status(400).json({ error: "This reset link is invalid." });
+
+    const { rows } = await query("SELECT * FROM users WHERE uid = $1", [uid]);
+    const user = rows[0];
+    try {
+      if (!user) throw new Error("missing user");
+      verifyResetToken(token, user);
+    } catch (e) {
+      return res.status(400).json({ error: "This reset link is invalid or has expired. Please request a new one." });
+    }
+
+    const check = validateStrongPassword(req.body.newPassword);
+    if (check.error) return res.status(400).json({ error: check.error });
+
+    await query(
+      `UPDATE users SET password_hash = $2, must_change_password = FALSE, password_updated_at = NOW()
+       WHERE uid = $1`,
+      [uid, await hashPassword(check.password)]
+    );
+    await clearFailures(user.email.toLowerCase());
+
+    return res.json({ success: true, message: "Password updated successfully. You can now sign in." });
+  } catch (err) {
+    console.error("[auth] reset-password error:", err.message);
+    return res.status(500).json({ error: "Failed to reset password. Please try again." });
+  }
+});
+
+function buildResetLink(token) {
+  const base = (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/+$/, "");
+  return `${base}/?resetToken=${encodeURIComponent(token)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Lockout endpoints (unchanged API)
+// ---------------------------------------------------------------------------
 
 /**
  * POST /api/auth/lockout-status  { email }
