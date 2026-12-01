@@ -273,18 +273,15 @@ router.post("/users/reset-password", verifyToken, requireSuperAdmin, async (req,
  */
 router.get("/lockouts", verifyToken, requireSuperAdmin, async (req, res) => {
   try {
-    const now = Date.now();
-    const snap = await adminDb.collection("loginLockouts").where("lockedUntil", ">", admin.firestore.Timestamp.fromMillis(now)).get();
-    const lockouts = snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        email: data.email || d.id,
-        failedAttempts: data.failedAttempts || 0,
-        lockedUntil: data.lockedUntil ? data.lockedUntil.toMillis() : null,
-        lastFailedAt: data.lastFailedAt ? data.lastFailedAt.toMillis() : null,
-      };
-    });
-    lockouts.sort((a, b) => (b.lastFailedAt || 0) - (a.lastFailedAt || 0));
+    const { rows } = await query(
+      "SELECT * FROM login_lockouts WHERE locked_until > NOW() ORDER BY last_failed_at DESC NULLS LAST"
+    );
+    const lockouts = rows.map((r) => ({
+      email: r.email,
+      failedAttempts: r.failed_attempts || 0,
+      lockedUntil: r.locked_until ? new Date(r.locked_until).getTime() : null,
+      lastFailedAt: r.last_failed_at ? new Date(r.last_failed_at).getTime() : null,
+    }));
     return res.json({ lockouts });
   } catch (error) {
     console.error("[AdminRoutes] Error listing lockouts:", error);
@@ -302,7 +299,7 @@ router.post("/lockouts/unlock", verifyToken, requireSuperAdmin, async (req, res)
     if (!email || email.includes("/")) {
       return res.status(400).json({ error: "A valid email is required." });
     }
-    await adminDb.collection("loginLockouts").doc(email).delete();
+    await query("DELETE FROM login_lockouts WHERE email = $1", [email]);
     return res.json({ unlocked: true, email });
   } catch (error) {
     console.error("[AdminRoutes] Error unlocking account:", error);
@@ -312,72 +309,31 @@ router.post("/lockouts/unlock", verifyToken, requireSuperAdmin, async (req, res)
 
 /**
  * DELETE /api/admin/ward-exec/:uid
- * Super Admin only: deletes a Ward Executive from Firebase Auth and Firestore.
+ * Super Admin only: deletes a Ward Executive and revokes access.
  */
 router.delete("/ward-exec/:uid", verifyToken, requireSuperAdmin, async (req, res) => {
   try {
     const { uid } = req.params;
-    if (!uid) {
-      return res.status(400).json({ error: "Executive UID is required." });
-    }
+    if (!uid) return res.status(400).json({ error: "Executive UID is required." });
 
-    const userDocRef = adminDb.collection("users").doc(uid);
-    const userSnap = await userDocRef.get();
-    let userData = userSnap.exists ? userSnap.data() : null;
+    const { rows } = await query("SELECT * FROM users WHERE uid = $1", [uid]);
+    const userData = rows[0] || null;
+    const emailToClean = String(userData?.email || req.query?.email || req.body?.email || "")
+      .toLowerCase()
+      .trim();
 
-    // 1. Delete from Firebase Auth by UID
-    try {
-      await adminAuth.deleteUser(uid);
-    } catch (authErr) {
-      if (authErr.code !== "auth/user-not-found") {
-        console.warn("[AdminRoutes] Warning deleting user by UID from Auth:", authErr.message);
+    await withTransaction(async (client) => {
+      await client.query("DELETE FROM users WHERE uid = $1", [uid]);
+      if (emailToClean) {
+        await client.query("DELETE FROM users WHERE LOWER(email) = $1 AND role = 'WARD_EXEC'", [emailToClean]);
+        await client.query("DELETE FROM login_lockouts WHERE email = $1", [emailToClean]);
       }
-    }
-
-    // 1b. If email is known (or queryable), also verify no Auth user remains with that email
-    const emailToClean = userData?.email || req.query?.email || req.body?.email;
-    if (emailToClean) {
-      try {
-        const authRecord = await adminAuth.getUserByEmail(emailToClean.toLowerCase().trim());
-        if (authRecord && authRecord.uid) {
-          await adminAuth.deleteUser(authRecord.uid);
-        }
-      } catch (e) {
-        // user-not-found is expected and fine
-      }
-    }
-
-    // 2. Delete primary user document from Firestore
-    await userDocRef.delete();
-
-    // 2b. Also purge any secondary or stray docs in `users` matching this email
-    if (emailToClean) {
-      try {
-        const strayDocs = await adminDb
-          .collection("users")
-          .where("email", "==", emailToClean.toLowerCase().trim())
-          .get();
-        const batch = adminDb.batch();
-        strayDocs.forEach((d) => batch.delete(d.ref));
-        await batch.commit();
-      } catch (e) {
-        console.warn("[AdminRoutes] Warning cleaning stray Firestore docs:", e.message);
-      }
-    }
-
-    // 3. Clean up any lockout document for this email
-    if (emailToClean) {
-      try {
-        await adminDb.collection("loginLockouts").doc(emailToClean.toLowerCase().trim()).delete();
-      } catch (e) {
-        // ignore
-      }
-    }
+    });
 
     return res.json({
       message: "Ward Executive successfully removed and access revoked.",
       uid,
-      wardNumber: userData?.wardNumber || null,
+      wardNumber: userData?.ward_number || null,
       email: userData?.email || null,
     });
   } catch (error) {
@@ -396,47 +352,30 @@ router.delete("/ward-exec/:uid", verifyToken, requireSuperAdmin, async (req, res
 router.post("/ward-exec/:uid/resend", verifyToken, requireSuperAdmin, async (req, res) => {
   try {
     const { uid } = req.params;
-    if (!uid) {
-      return res.status(400).json({ error: "Executive UID is required." });
-    }
+    if (!uid) return res.status(400).json({ error: "Executive UID is required." });
 
-    const userDocRef = adminDb.collection("users").doc(uid);
-    const userSnap = await userDocRef.get();
-    if (!userSnap.exists) {
-      return res.status(404).json({ error: "Executive profile not found." });
-    }
-
-    const data = userSnap.data();
-
-    // Generate new secure, copy-friendly temporary password
     const tempPassword = generateTemporaryPassword(10);
+    const { rows } = await query(
+      `UPDATE users SET password_hash = $2, must_change_password = TRUE, last_password_reset_at = NOW()
+        WHERE uid = $1 RETURNING *`,
+      [uid, await hashPassword(tempPassword)]
+    );
+    const data = rows[0];
+    if (!data) return res.status(404).json({ error: "Executive profile not found." });
 
-    // Update password in Firebase Auth
-    await adminAuth.updateUser(uid, { password: tempPassword });
-
-    // Update mustChangePassword in Firestore
-    await userDocRef.update({
-      mustChangePassword: true,
-      lastPasswordResetAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-
-    // Clear any lockout record for this email so login succeeds immediately
     if (data.email) {
-      try {
-        await adminDb.collection("loginLockouts").doc(data.email.toLowerCase().trim()).delete();
-      } catch (lErr) {}
+      await query("DELETE FROM login_lockouts WHERE email = $1", [data.email.toLowerCase().trim()]).catch(() => {});
     }
 
-    // Send email
     let emailSent = true;
     try {
       await sendWardExecCredentials({
-        name: data.fullName,
-        fullName: data.fullName,
+        name: data.full_name,
+        fullName: data.full_name,
         email: data.email,
-        wardNumber: data.wardNumber,
-        servicePeriod: data.servicePeriod,
-        executiveId: data.executiveId,
+        wardNumber: data.ward_number,
+        servicePeriod: data.service_period,
+        executiveId: data.executive_id,
         tempPassword,
       });
     } catch (e) {
@@ -444,36 +383,28 @@ router.post("/ward-exec/:uid/resend", verifyToken, requireSuperAdmin, async (req
       emailSent = false;
     }
 
-    return res.json({
-      message: "Credentials refreshed and dispatched.",
-      email: data.email,
-      emailSent,
-    });
+    return res.json({ message: "Credentials refreshed and dispatched.", email: data.email, emailSent });
   } catch (error) {
     console.error("[AdminRoutes] Error resending credentials:", error);
-    return res.status(500).json({
-      error: "Failed to resend credentials.",
-      details: error.message,
-    });
+    return res.status(500).json({ error: "Failed to resend credentials.", details: error.message });
   }
 });
 
 /**
- * POST /api/admin/toggle-system-status
+ * POST /api/admin/toggle-system-status  { systemActive }
  * Toggles maintenance break (freezes Ward Executive logins, allows only Super Admin).
  */
 router.post("/toggle-system-status", verifyToken, requireSuperAdmin, async (req, res) => {
   try {
-    const { systemActive } = req.body;
-    const isActive = Boolean(systemActive);
-    await adminDb.collection("systemSettings").doc("maintenance").set(
-      {
-        systemActive: isActive,
-        maintenanceMode: !isActive,
-        updatedAt: new Date().toISOString(),
-        updatedBy: req.user?.email || req.user?.uid || "SUPER_ADMIN",
-      },
-      { merge: true }
+    const isActive = Boolean(req.body.systemActive);
+    await query(
+      `INSERT INTO system_settings (id, system_active, maintenance_mode, updated_by, updated_at)
+       VALUES ('maintenance', $1, $2, $3, NOW())
+       ON CONFLICT (id) DO UPDATE
+         SET system_active = EXCLUDED.system_active,
+             maintenance_mode = EXCLUDED.maintenance_mode,
+             updated_by = EXCLUDED.updated_by`,
+      [isActive, !isActive, req.user?.email || req.user?.uid || "SUPER_ADMIN"]
     );
 
     return res.json({
