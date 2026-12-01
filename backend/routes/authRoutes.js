@@ -275,9 +275,7 @@ router.post("/lockout-status", rateLimit, async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email);
     if (!email) return res.status(400).json({ error: "A valid email is required." });
-
-    const snap = await adminDb.collection(COLLECTION).doc(email).get();
-    return res.json(summarize(snap.exists ? snap.data() : null));
+    return res.json(await getLockout(email));
   } catch (err) {
     console.error("[auth] lockout-status error:", err.message);
     return res.status(500).json({ error: "Could not check lockout status." });
@@ -287,40 +285,13 @@ router.post("/lockout-status", rateLimit, async (req, res) => {
 /**
  * POST /api/auth/record-failure  { email }
  * Records a failed sign-in. The 3rd failure locks the email for 24 hours.
+ * (/login now records failures itself; this stays for API compatibility.)
  */
 router.post("/record-failure", rateLimit, async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email);
     if (!email) return res.status(400).json({ error: "A valid email is required." });
-
-    const ref = adminDb.collection(COLLECTION).doc(email);
-    const result = await adminDb.runTransaction(async (tx) => {
-      const snap = await tx.get(ref);
-      const current = snap.exists ? snap.data() : {};
-      const state = summarize(current);
-
-      // Already locked: do not extend or increment.
-      if (state.locked) return state;
-
-      // A previous lock that has expired starts a fresh count.
-      const expired = toMillis(current.lockedUntil) && toMillis(current.lockedUntil) <= Date.now();
-      const previous = expired ? 0 : current.failedAttempts || 0;
-      const failedAttempts = previous + 1;
-
-      const update = {
-        email,
-        failedAttempts,
-        lockedUntil: null,
-        lastFailedAt: admin.firestore.Timestamp.now(),
-      };
-      if (failedAttempts >= MAX_ATTEMPTS) {
-        update.lockedUntil = admin.firestore.Timestamp.fromMillis(Date.now() + LOCK_DURATION_MS);
-      }
-      tx.set(ref, update, { merge: true });
-      return summarize(update);
-    });
-
-    return res.json(result);
+    return res.json(await recordFailure(email));
   } catch (err) {
     console.error("[auth] record-failure error:", err.message);
     return res.status(500).json({ error: "Could not record failed attempt." });
@@ -335,7 +306,7 @@ router.post("/clear-failures", rateLimit, verifyToken, async (req, res) => {
   try {
     const email = normalizeEmail(req.user.email);
     if (!email) return res.status(400).json({ error: "Token has no valid email." });
-    await adminDb.collection(COLLECTION).doc(email).delete();
+    await clearFailures(email);
     return res.json({ cleared: true });
   } catch (err) {
     console.error("[auth] clear-failures error:", err.message);
