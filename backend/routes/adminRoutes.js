@@ -1,11 +1,41 @@
 const express = require("express");
-const crypto = require("crypto");
-const { admin, adminAuth, adminDb } = require("../firebaseAdmin");
+const { query, withTransaction } = require("../db");
 const { verifyToken, requireSuperAdmin, requireWardExec } = require("../middleware/authMiddleware");
 const { sendWardExecCredentials, sendPasswordResetEmailService, sendAdminCredentials } = require("../services/emailService");
 const { generateTemporaryPassword } = require("../utils/passwordHelper");
+const { hashPassword, newUid, signResetToken } = require("../utils/authHelper");
+const { userToApi } = require("../db/mappers");
+const { buildResetLink } = require("./authRoutes");
 
 const router = express.Router();
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const pad2 = (n) => (n < 10 ? "0" + n : String(n));
+
+const isUniqueViolation = (err) => err && err.code === "23505";
+
+/**
+ * Next sequential ID for a ward, e.g. WE-4-3 / CON-4-3.
+ * Uses the highest existing sequence (not a row count) so deleted rows never cause a duplicate.
+ */
+async function nextSequentialId(client, { prefix, role, column, ward }) {
+  const { rows } = await client.query(
+    `SELECT COUNT(*)::int AS count,
+            COALESCE(MAX(NULLIF(SUBSTRING(${column} FROM '-(\\d+)$'), '')::int), 0) AS max_seq
+       FROM users
+      WHERE role = $1 AND ward_number = $2`,
+    [role, ward]
+  );
+  const { count, max_seq } = rows[0];
+  return { id: `${prefix}-${ward}-${max_seq + 1}`, currentCount: count };
+}
+
+function postFor(u) {
+  if (u.role === "SUPER_ADMIN") return "Super Administrator";
+  if (u.role === "WARD_EXEC") return `Ward Executive (Ward ${u.wardNumber ? pad2(u.wardNumber) : "N/A"})`;
+  if (u.role === "CONTRACTOR") return `Civic Contractor (Ward ${u.wardNumber ? pad2(u.wardNumber) : "N/A"})`;
+  return "Municipal Staff";
+}
 
 /**
  * POST /api/admin/provision-ward-exec
@@ -13,11 +43,9 @@ const router = express.Router();
  * Provisions a new Ward Executive for a designated ward (1 - 19):
  * 1. Validates payload (fullName/name, phone/number, email/gmail, wardNumber, servicePeriod/timePeriod)
  * 2. Calculates sequential executive ID for the ward (e.g. WE-4-1, WE-4-2, WE-12-1)
- * 3. Generates secure random 8-character temporary password
- * 4. Creates user in Firebase Auth
- * 5. Sets custom user claims: { role: 'WARD_EXEC', wardNumber, executiveId }
- * 6. Stores user document in Firestore `users/{uid}`
- * 7. Dispatches onboarding email with login credentials and sequential ID
+ * 3. Generates a temporary password (bcrypt-hashed in the users table)
+ * 4. Stores the user row with role WARD_EXEC, wardNumber, executiveId
+ * 5. Dispatches onboarding email with login credentials and sequential ID
  */
 router.post("/provision-ward-exec", verifyToken, requireSuperAdmin, async (req, res) => {
   try {
@@ -27,107 +55,62 @@ router.post("/provision-ward-exec", verifyToken, requireSuperAdmin, async (req, 
     const rawWardNumber = req.body.wardNumber;
     const rawServicePeriod = req.body.servicePeriod || req.body.timePeriod;
 
-    // 1. Validate required fields
-    if (!rawEmail || typeof rawEmail !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail.trim())) {
-      return res.status(400).json({
-        error: "A valid email address is required."
-      });
+    if (!rawEmail || typeof rawEmail !== "string" || !EMAIL_RE.test(rawEmail.trim())) {
+      return res.status(400).json({ error: "A valid email address is required." });
     }
 
     const ward = Number(rawWardNumber);
     if (!Number.isInteger(ward) || ward < 1 || ward > 19) {
       return res.status(400).json({
-        error: "Invalid wardNumber. Biratnagar Metropolitan City comprises wards 1 through 19 (must be an integer from 1 to 19)."
+        error: "Invalid wardNumber. Biratnagar Metropolitan City comprises wards 1 through 19 (must be an integer from 1 to 19).",
       });
     }
 
     if (!rawFullName || typeof rawFullName !== "string" || !rawFullName.trim()) {
-      return res.status(400).json({
-        error: "Full name is required."
-      });
+      return res.status(400).json({ error: "Full name is required." });
     }
 
     const cleanEmail = rawEmail.trim().toLowerCase();
     const cleanFullName = rawFullName.trim();
     const cleanPhone = rawPhone ? String(rawPhone).trim() : null;
-    const cleanServicePeriod = (rawServicePeriod && typeof rawServicePeriod === "string" && rawServicePeriod.trim())
-      ? rawServicePeriod.trim()
-      : "2081 - 2086 B.S.";
+    const cleanServicePeriod =
+      rawServicePeriod && typeof rawServicePeriod === "string" && rawServicePeriod.trim()
+        ? rawServicePeriod.trim()
+        : "2081 - 2086 B.S.";
 
-    // 2. Calculate sequential executive ID for the ward
-    const existingExecsSnap = await adminDb
-      .collection("users")
-      .where("role", "==", "WARD_EXEC")
-      .where("wardNumber", "==", ward)
-      .get();
-
-    const seqNumber = existingExecsSnap.size + 1;
-    const executiveId = `WE-${ward}-${seqNumber}`;
-
-    // 3. Generate secure, copy-friendly temporary password
     const tempPassword = generateTemporaryPassword(10);
+    const passwordHash = await hashPassword(tempPassword);
+    const uid = newUid();
 
-    // 4. Create user in Firebase Auth
-    let userRecord;
+    let executiveId;
     try {
-      userRecord = await adminAuth.createUser({
-        email: cleanEmail,
-        password: tempPassword,
-        displayName: cleanFullName
+      executiveId = await withTransaction(async (client) => {
+        // Serialize ID allocation per ward.
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`WE-${ward}`]);
+        const { id } = await nextSequentialId(client, {
+          prefix: "WE",
+          role: "WARD_EXEC",
+          column: "executive_id",
+          ward,
+        });
+        await client.query(
+          `INSERT INTO users (uid, email, password_hash, full_name, display_name, phone, role, ward_number,
+                              executive_id, service_period, is_active, must_change_password)
+           VALUES ($1, $2, $3, $4, $4, $5, 'WARD_EXEC', $6, $7, $8, TRUE, TRUE)`,
+          [uid, cleanEmail, passwordHash, cleanFullName, cleanPhone, ward, id, cleanServicePeriod]
+        );
+        await client.query("DELETE FROM login_lockouts WHERE email = $1", [cleanEmail]);
+        return id;
       });
-    } catch (authError) {
-      if (authError.code === "auth/email-already-exists") {
+    } catch (err) {
+      if (isUniqueViolation(err)) {
         return res.status(409).json({
-          error: `A user account with email '${cleanEmail}' already exists in the system.`
+          error: `A user account with email '${cleanEmail}' already exists in the system.`,
         });
       }
-      if (authError.code === "auth/invalid-password") {
-        return res.status(400).json({
-          error: "Generated temporary password does not meet Firebase Auth criteria."
-        });
-      }
-      throw authError;
+      throw err;
     }
 
-    // 5. Assign Custom User Claims in Firebase Auth & 6. Save Firestore doc
-    try {
-      await adminAuth.setCustomUserClaims(userRecord.uid, {
-        role: "WARD_EXEC",
-        wardNumber: ward,
-        executiveId
-      });
-
-      const userDocData = {
-        uid: userRecord.uid,
-        executiveId,
-        email: cleanEmail,
-        fullName: cleanFullName,
-        phone: cleanPhone,
-        role: "WARD_EXEC",
-        wardNumber: ward,
-        servicePeriod: cleanServicePeriod,
-        isActive: true,
-        mustChangePassword: true,
-        createdAt: admin.firestore.FieldValue.serverTimestamp()
-      };
-
-      await adminDb.collection("users").doc(userRecord.uid).set(userDocData);
-    } catch (saveError) {
-      console.error("[AdminRoutes] Rollback: Deleting orphan auth user due to error:", saveError.message);
-      try {
-        await adminAuth.deleteUser(userRecord.uid);
-      } catch (delErr) {
-        console.error("[AdminRoutes] Failed to clean up user during rollback:", delErr.message);
-      }
-      throw saveError;
-    }
-
-    // Clear any prior lockout record for this email
-    try {
-      await adminDb.collection("loginLockouts").doc(cleanEmail).delete();
-    } catch (lErr) {}
-
-    // 7. Dispatch onboarding credentials email
     let emailDispatched = true;
     try {
       await sendWardExecCredentials({
@@ -137,188 +120,96 @@ router.post("/provision-ward-exec", verifyToken, requireSuperAdmin, async (req, 
         wardNumber: ward,
         servicePeriod: cleanServicePeriod,
         executiveId,
-        tempPassword
+        tempPassword,
       });
     } catch (emailErr) {
       console.error("[AdminRoutes] Warning: Email dispatch encountered an issue:", emailErr.message);
       emailDispatched = false;
     }
 
-    // 8. Return HTTP 201 Created
     return res.status(201).json({
       message: "Ward Executive successfully provisioned",
-      uid: userRecord.uid,
+      uid,
       executiveId,
       wardNumber: ward,
-      emailSent: emailDispatched
+      emailSent: emailDispatched,
     });
   } catch (error) {
     console.error("[AdminRoutes] Error provisioning Ward Executive:", error);
     return res.status(500).json({
       error: "An unexpected error occurred while provisioning the Ward Executive.",
-      details: error.message
+      details: error.message,
     });
   }
 });
 
 /**
  * GET /api/admin/ward-execs
- * Lists all registered Ward Executives.
- * Accessible to Super Admin and authenticated staff.
- * Returns array sorted by wardNumber, then executiveId.
+ * Lists all registered Ward Executives, sorted by wardNumber, then executiveId.
  */
 router.get("/ward-execs", verifyToken, requireWardExec, async (req, res) => {
   try {
-    const snapshot = await adminDb
-      .collection("users")
-      .where("role", "==", "WARD_EXEC")
-      .get();
-
-    const executives = [];
-    snapshot.forEach((doc) => {
-      executives.push(doc.data());
-    });
-
-    // Sort by wardNumber ascending, then executiveId ascending
+    const { rows } = await query("SELECT * FROM users WHERE role = 'WARD_EXEC'");
+    const executives = rows.map(userToApi);
     executives.sort((a, b) => {
       const wardA = Number(a.wardNumber) || 0;
       const wardB = Number(b.wardNumber) || 0;
-      if (wardA !== wardB) {
-        return wardA - wardB;
-      }
+      if (wardA !== wardB) return wardA - wardB;
       return String(a.executiveId || "").localeCompare(String(b.executiveId || ""), undefined, { numeric: true });
     });
-
     return res.json({ executives });
   } catch (error) {
     console.error("[AdminRoutes] Error listing Ward Executives:", error);
-    return res.status(500).json({
-      error: "Failed to retrieve Ward Executives list.",
-      details: error.message
-    });
+    return res.status(500).json({ error: "Failed to retrieve Ward Executives list.", details: error.message });
   }
 });
 
 /**
  * GET /api/admin/next-id/:wardNumber
  * Returns the next anticipated sequential ID for a given ward (e.g. { nextExecutiveId: 'WE-4-1' }).
- * Allows the admin UI to display a live preview before provisioning.
- * Accessible to Super Admin and authenticated staff.
  */
 router.get("/next-id/:wardNumber", verifyToken, requireWardExec, async (req, res) => {
   try {
     const ward = Number(req.params.wardNumber);
     if (!Number.isInteger(ward) || ward < 1 || ward > 19) {
       return res.status(400).json({
-        error: "Invalid wardNumber. Biratnagar Metropolitan City comprises wards 1 through 19 (must be an integer from 1 to 19)."
+        error: "Invalid wardNumber. Biratnagar Metropolitan City comprises wards 1 through 19 (must be an integer from 1 to 19).",
       });
     }
 
-    const existingExecsSnap = await adminDb
-      .collection("users")
-      .where("role", "==", "WARD_EXEC")
-      .where("wardNumber", "==", ward)
-      .get();
+    const { id, currentCount } = await nextSequentialId(
+      { query: (t, p) => query(t, p) },
+      { prefix: "WE", role: "WARD_EXEC", column: "executive_id", ward }
+    );
 
-    const seqNumber = existingExecsSnap.size + 1;
-    const nextExecutiveId = `WE-${ward}-${seqNumber}`;
-
-    return res.json({
-      nextExecutiveId,
-      wardNumber: ward,
-      currentCount: existingExecsSnap.size
-    });
+    return res.json({ nextExecutiveId: id, wardNumber: ward, currentCount });
   } catch (error) {
     console.error("[AdminRoutes] Error calculating next executive ID:", error);
-    return res.status(500).json({
-      error: "Failed to calculate next executive ID.",
-      details: error.message
-    });
+    return res.status(500).json({ error: "Failed to calculate next executive ID.", details: error.message });
   }
 });
 
 /**
  * GET /api/admin/users
- * Super Admin only: lists all registered and logged-in municipal users with name, email, post/role, and auth metadata.
+ * Super Admin only: lists all municipal users with name, email, post/role, and sign-in metadata.
  */
 router.get("/users", verifyToken, requireSuperAdmin, async (req, res) => {
   try {
-    const snapshot = await adminDb.collection("users").get();
-
-    // Fetch auth users to get accurate metadata (creationTime, lastSignInTime)
-    let authUsersList = [];
-    try {
-      const listRes = await adminAuth.listUsers(1000);
-      authUsersList = listRes.users || [];
-    } catch (authErr) {
-      console.warn("[AdminRoutes] auth.listUsers warning:", authErr.message);
-    }
-
-    const mergedList = [];
-    const processedUids = new Set();
-
-    // 1. Process from Firestore collection
-    snapshot.forEach((doc) => {
-      const d = doc.data();
-      const authU = authUsersList.find(
-        (u) => u.uid === doc.id || (d.email && u.email && u.email.toLowerCase() === d.email.toLowerCase())
-      );
-      processedUids.add(doc.id);
-      if (authU) processedUids.add(authU.uid);
-
-      let post = "Municipal Staff";
-      if (d.role === "SUPER_ADMIN") {
-        post = "Super Administrator";
-      } else if (d.role === "WARD_EXEC") {
-        post = `Ward Executive (Ward ${d.wardNumber ? (d.wardNumber < 10 ? '0' + d.wardNumber : d.wardNumber) : 'N/A'})`;
-      } else if (d.role === "CONTRACTOR") {
-        post = `Civic Contractor (Ward ${d.wardNumber ? (d.wardNumber < 10 ? '0' + d.wardNumber : d.wardNumber) : 'N/A'})`;
-      }
-
-      mergedList.push({
-        uid: doc.id,
-        ...d,
-        email: d.email || authU?.email || "",
-        fullName: d.fullName || d.companyName || d.displayName || authU?.displayName || "System User",
-        role: d.role || authU?.customClaims?.role || "WARD_EXEC",
-        post,
-        creationTime: authU?.metadata?.creationTime || d.createdAt || null,
-        lastSignInTime: authU?.metadata?.lastSignInTime || d.lastLoginAt || null,
-        isActive: d.isActive !== false,
-      });
+    const { rows } = await query("SELECT * FROM users");
+    const users = rows.map((row) => {
+      const u = userToApi(row);
+      return {
+        ...u,
+        fullName: u.fullName || u.companyName || u.displayName || "System User",
+        post: postFor(u),
+        creationTime: u.createdAt,
+        lastSignInTime: u.lastLoginAt,
+        isActive: u.isActive !== false,
+      };
     });
 
-    // 2. Add any Firebase Auth users that might not have a Firestore doc yet
-    authUsersList.forEach((authU) => {
-      if (!processedUids.has(authU.uid)) {
-        processedUids.add(authU.uid);
-        const role = authU.customClaims?.role || (authU.email?.includes("admin") ? "SUPER_ADMIN" : "USER");
-        let post = "Municipal Staff";
-        if (role === "SUPER_ADMIN") {
-          post = "Super Administrator";
-        } else if (role === "WARD_EXEC") {
-          post = `Ward Executive (Ward ${authU.customClaims?.wardNumber || 'N/A'})`;
-        } else if (role === "CONTRACTOR") {
-          post = "Civic Contractor";
-        }
-
-        mergedList.push({
-          uid: authU.uid,
-          email: authU.email || "",
-          fullName: authU.displayName || authU.email?.split("@")[0] || "Administrator",
-          role,
-          post,
-          wardNumber: authU.customClaims?.wardNumber || null,
-          creationTime: authU.metadata?.creationTime || null,
-          lastSignInTime: authU.metadata?.lastSignInTime || null,
-          isActive: true,
-        });
-      }
-    });
-
-    // Sort by role precedence (SUPER_ADMIN first, then WARD_EXEC, then CONTRACTOR), then by ward/name
     const roleWeight = { SUPER_ADMIN: 1, WARD_EXEC: 2, CONTRACTOR: 3 };
-    mergedList.sort((a, b) => {
+    users.sort((a, b) => {
       const weightA = roleWeight[a.role] || 99;
       const weightB = roleWeight[b.role] || 99;
       if (weightA !== weightB) return weightA - weightB;
@@ -328,19 +219,16 @@ router.get("/users", verifyToken, requireSuperAdmin, async (req, res) => {
       return String(a.fullName || "").localeCompare(String(b.fullName || ""));
     });
 
-    return res.json({ users: mergedList });
+    return res.json({ users });
   } catch (error) {
     console.error("[AdminRoutes] Error listing all users:", error);
-    return res.status(500).json({
-      error: "Failed to retrieve users list.",
-      details: error.message
-    });
+    return res.status(500).json({ error: "Failed to retrieve users list.", details: error.message });
   }
 });
 
 /**
- * POST /api/admin/users/reset-password
- * Super Admin only: Generates a password reset link and dispatches email to that user.
+ * POST /api/admin/users/reset-password  { email, name? }
+ * Super Admin only: generates a password reset link and emails it to that user.
  */
 router.post("/users/reset-password", verifyToken, requireSuperAdmin, async (req, res) => {
   try {
@@ -349,7 +237,12 @@ router.post("/users/reset-password", verifyToken, requireSuperAdmin, async (req,
       return res.status(400).json({ error: "A valid email is required." });
     }
 
-    const resetLink = await adminAuth.generatePasswordResetLink(email);
+    const { rows } = await query("SELECT * FROM users WHERE LOWER(email) = $1", [email]);
+    if (!rows[0]) {
+      return res.status(404).json({ error: `No account exists for ${email}.` });
+    }
+
+    const resetLink = buildResetLink(signResetToken(rows[0]));
     let emailSent = false;
     try {
       emailSent = await sendPasswordResetEmailService({
@@ -370,10 +263,7 @@ router.post("/users/reset-password", verifyToken, requireSuperAdmin, async (req,
     });
   } catch (error) {
     console.error("[AdminRoutes] Error resetting user password:", error);
-    return res.status(500).json({
-      error: "Failed to generate password reset for user.",
-      details: error.message,
-    });
+    return res.status(500).json({ error: "Failed to generate password reset for user.", details: error.message });
   }
 });
 
