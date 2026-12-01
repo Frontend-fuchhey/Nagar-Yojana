@@ -319,18 +319,17 @@ router.post("/clear-failures", rateLimit, verifyToken, async (req, res) => {
  * Returns current municipal system status (systemActive / maintenanceMode).
  */
 router.get("/system-status", async (req, res) => {
+  res.set({
+    "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",
+    Pragma: "no-cache",
+    Expires: "0",
+  });
   try {
-    res.set({
-      "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",
-      Pragma: "no-cache",
-      Expires: "0",
-    });
-    const snap = await adminDb.collection("systemSettings").doc("maintenance").get();
-    if (!snap.exists) {
-      return res.json({ systemActive: true, maintenanceMode: false });
-    }
-    const data = snap.data();
-    const isActive = data.systemActive !== undefined ? Boolean(data.systemActive) : !data.maintenanceMode;
+    const { rows } = await query(
+      "SELECT system_active, maintenance_mode FROM system_settings WHERE id = 'maintenance'"
+    );
+    if (!rows[0]) return res.json({ systemActive: true, maintenanceMode: false });
+    const isActive = rows[0].system_active !== null ? Boolean(rows[0].system_active) : !rows[0].maintenance_mode;
     return res.json({ systemActive: isActive, maintenanceMode: !isActive });
   } catch (err) {
     console.warn("[auth] system-status check fallback:", err.message);
@@ -338,115 +337,81 @@ router.get("/system-status", async (req, res) => {
   }
 });
 
-function validateStrongPassword(rawPassword) {
-  const cleanPassword = (typeof rawPassword === "string" ? rawPassword : "")
-    .trim()
-    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, "");
-
-  if (cleanPassword.length < 6 || cleanPassword.length > 128) {
-    return { error: "New password must be between 6 and 128 characters." };
-  }
-
-  if (
-    !/[A-Z]/.test(cleanPassword) ||
-    !/[a-z]/.test(cleanPassword) ||
-    !/\d/.test(cleanPassword) ||
-    !/[^A-Za-z0-9\s]/.test(cleanPassword)
-  ) {
-    return {
-      error: "New password must contain capital and small letters, a number, and a symbol.",
-    };
-  }
-
-  return { password: cleanPassword };
-}
-
 /**
- * POST /api/auth/complete-first-login-password
- * Authenticated: updates the signed-in user's password in Firebase Auth
- * ONLY when `mustChangePassword === true` in Firestore, then clears the flag.
+ * POST /api/auth/complete-first-login-password  { newPassword }
+ * Authenticated: sets a new password ONLY while must_change_password is true, then clears the flag.
  */
 router.post("/complete-first-login-password", rateLimit, verifyToken, async (req, res) => {
   try {
     const uid = req.user.uid;
-    const userDocSnap = await adminDb.collection("users").doc(uid).get();
-    if (!userDocSnap.exists || userDocSnap.data()?.mustChangePassword !== true) {
+    const { rows } = await query("SELECT must_change_password FROM users WHERE uid = $1", [uid]);
+    if (!rows[0] || rows[0].must_change_password !== true) {
       return res.status(403).json({
         error: "Password update requires confirming your current password from your profile.",
       });
     }
 
     const check = validateStrongPassword(req.body.newPassword);
-    if (check.error) {
-      return res.status(400).json({ error: check.error });
-    }
+    if (check.error) return res.status(400).json({ error: check.error });
 
-    await adminAuth.updateUser(uid, { password: check.password });
-
-    await adminDb.collection("users").doc(uid).set(
-      {
-        mustChangePassword: false,
-        passwordUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      },
-      { merge: true }
+    await query(
+      `UPDATE users SET password_hash = $2, must_change_password = FALSE, password_updated_at = NOW()
+       WHERE uid = $1`,
+      [uid, await hashPassword(check.password)]
     );
 
-    return res.json({
-      success: true,
-      message: "Password updated successfully.",
-    });
+    return res.json({ success: true, message: "Password updated successfully." });
   } catch (err) {
     console.error("[auth] complete-first-login-password error:", err.message);
-    return res.status(500).json({
-      error: "Failed to update password. Please try again.",
-    });
+    return res.status(500).json({ error: "Failed to update password. Please try again." });
   }
 });
 
 /**
- * POST /api/auth/change-password
- * Authenticated: requires recent re-authentication with the user's current password
- * (enforced via Firebase ID token `auth_time`), updates Firebase Auth securely,
- * and records `passwordUpdatedAt` in Firestore. No password is ever stored in Firestore.
+ * POST /api/auth/change-password  { newPassword, currentPassword? }
+ * Authenticated: requires proof of the current password, either `currentPassword` in the
+ * body or a session token issued within the last 2 minutes (fresh re-authentication).
  */
 router.post("/change-password", rateLimit, verifyToken, async (req, res) => {
   try {
     const uid = req.user.uid;
-    const authTimeSec = Number(req.user.auth_time || 0);
-    const nowSec = Math.floor(Date.now() / 1000);
+    const { rows } = await query("SELECT password_hash FROM users WHERE uid = $1", [uid]);
+    if (!rows[0]) return res.status(404).json({ error: "Profile not found." });
 
-    // Enforce that the user just re-authenticated with their current password (within 2 minutes)
-    if (!authTimeSec || nowSec - authTimeSec > 120) {
+    let verified = false;
+    if (typeof req.body.currentPassword === "string" && req.body.currentPassword) {
+      const cleanCurrent = req.body.currentPassword.trim().replace(/[​-‍﻿ ]/g, "");
+      verified = await verifyPassword(cleanCurrent, rows[0].password_hash);
+      if (!verified) {
+        return res.status(401).json({ error: "Current password is incorrect. Please check and try again." });
+      }
+    } else {
+      const authTimeSec = Number(req.user.auth_time || 0);
+      const nowSec = Math.floor(Date.now() / 1000);
+      verified = !!authTimeSec && nowSec - authTimeSec <= 120;
+    }
+
+    if (!verified) {
       return res.status(401).json({
         error: "Please verify your current password before updating to a new password.",
       });
     }
 
     const check = validateStrongPassword(req.body.newPassword);
-    if (check.error) {
-      return res.status(400).json({ error: check.error });
-    }
+    if (check.error) return res.status(400).json({ error: check.error });
 
-    await adminAuth.updateUser(uid, { password: check.password });
-
-    await adminDb.collection("users").doc(uid).set(
-      {
-        mustChangePassword: false,
-        passwordUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      },
-      { merge: true }
+    await query(
+      `UPDATE users SET password_hash = $2, must_change_password = FALSE, password_updated_at = NOW()
+       WHERE uid = $1`,
+      [uid, await hashPassword(check.password)]
     );
 
-    return res.json({
-      success: true,
-      message: "Password updated successfully.",
-    });
+    return res.json({ success: true, message: "Password updated successfully." });
   } catch (err) {
     console.error("[auth] change-password error:", err.message);
-    return res.status(500).json({
-      error: "Failed to update password. Please try again.",
-    });
+    return res.status(500).json({ error: "Failed to update password. Please try again." });
   }
 });
 
 module.exports = router;
+module.exports.buildResetLink = buildResetLink;
