@@ -270,8 +270,13 @@ app.get("/", (req, res) => {
 });
 
 // Health check endpoint
-app.get("/health", (req, res) => {
-  res.json({ status: "ok", service: "Nagarयोजना API (Biratnagar)" });
+app.get("/health", async (req, res) => {
+  try {
+    await query("SELECT 1");
+    res.json({ status: "ok", database: "ok", service: "Nagarयोजना API (Biratnagar)" });
+  } catch (err) {
+    res.status(503).json({ status: "degraded", database: "unreachable", service: "Nagarयोजना API (Biratnagar)" });
+  }
 });
 
 // 404 Catch-All Middleware
