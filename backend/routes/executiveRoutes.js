@@ -279,45 +279,38 @@ router.get("/contractors", verifyToken, requireWardExec, async (req, res) => {
 router.post("/contractor/:uid/resend", verifyToken, requireWardExec, async (req, res) => {
   try {
     const { uid } = req.params;
-    const userDocRef = adminDb.collection("users").doc(uid);
-    const snap = await userDocRef.get();
-    if (!snap.exists) {
+    const { rows } = await query("SELECT * FROM users WHERE uid = $1", [uid]);
+    const data = rows[0];
+    if (!data) {
       return res.status(404).json({ error: "Contractor profile not found." });
     }
 
-    const data = snap.data();
-    // Security check: must belong to caller's ward
-    if (req.user.role !== "SUPER_ADMIN" && Number(data.wardNumber) !== Number(req.user.wardNumber)) {
+    if (req.user.role !== "SUPER_ADMIN" && Number(data.ward_number) !== Number(req.user.wardNumber)) {
       return res.status(403).json({ error: "Cannot manage contractors outside your ward." });
     }
 
-    // Generate new secure, copy-friendly temporary password
     const tempPassword = generateTemporaryPassword(10);
+    await query(
+      `UPDATE users SET password_hash = $2, must_change_password = TRUE, last_password_reset_at = NOW()
+        WHERE uid = $1`,
+      [uid, await hashPassword(tempPassword)]
+    );
 
-    await adminAuth.updateUser(uid, { password: tempPassword });
-    await userDocRef.update({
-      mustChangePassword: true,
-      lastPasswordResetAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-
-    // Clear any lockout record for this email so login succeeds immediately
     if (data.email) {
-      try {
-        await adminDb.collection("loginLockouts").doc(data.email.toLowerCase().trim()).delete();
-      } catch (lErr) {}
+      await query("DELETE FROM login_lockouts WHERE email = $1", [data.email.toLowerCase().trim()]).catch(() => {});
     }
 
     let emailSent = true;
     try {
       await sendContractorCredentials({
-        name: data.companyName || data.fullName,
-        companyName: data.companyName,
+        name: data.company_name || data.full_name,
+        companyName: data.company_name,
         email: data.email,
-        wardNumber: data.wardNumber,
+        wardNumber: data.ward_number,
         tempPassword,
-        contractorId: data.contractorId,
-        projectTitle: data.projectTitle,
-        projectId: data.projectId,
+        contractorId: data.contractor_id,
+        projectTitle: data.project_title,
+        projectId: data.project_id !== null ? String(data.project_id) : null,
       });
     } catch (e) {
       emailSent = false;
@@ -337,36 +330,27 @@ router.post("/contractor/:uid/resend", verifyToken, requireWardExec, async (req,
 router.delete("/contractor/:uid", verifyToken, requireWardExec, async (req, res) => {
   try {
     const { uid } = req.params;
-    const userDocRef = adminDb.collection("users").doc(uid);
-    const snap = await userDocRef.get();
-    if (!snap.exists) {
+    const { rows } = await query("SELECT * FROM users WHERE uid = $1", [uid]);
+    const data = rows[0];
+    if (!data) {
       return res.status(404).json({ error: "Contractor profile not found." });
     }
 
-    const data = snap.data();
-    if (req.user.role !== "SUPER_ADMIN" && Number(data.wardNumber) !== Number(req.user.wardNumber)) {
+    if (req.user.role !== "SUPER_ADMIN" && Number(data.ward_number) !== Number(req.user.wardNumber)) {
       return res.status(403).json({ error: "Cannot delete contractor from another ward." });
     }
 
-    // If contractor is linked to a project, clear the contractor fields
-    if (data.projectId) {
-      try {
-        await adminDb.collection("projects").doc(String(data.projectId)).update({
-          contractorId: null,
-          contractor: "Pending Appointment",
-          contractorEmail: null,
-          updatedAt: new Date().toISOString(),
-        });
-      } catch (pErr) {}
-    }
-
-    // Delete Firestore user document
-    await userDocRef.delete();
-
-    // Delete Firebase Auth user
-    try {
-      await adminAuth.deleteUser(uid);
-    } catch (aErr) {}
+    await withTransaction(async (client) => {
+      if (data.project_id !== null) {
+        await client.query(
+          `UPDATE projects
+              SET contractor_id = NULL, contractor = 'Pending Appointment', contractor_email = NULL
+            WHERE id = $1`,
+          [data.project_id]
+        );
+      }
+      await client.query("DELETE FROM users WHERE uid = $1", [uid]);
+    });
 
     return res.json({ message: "Contractor appointment revoked successfully." });
   } catch (error) {
@@ -381,46 +365,50 @@ router.delete("/contractor/:uid", verifyToken, requireWardExec, async (req, res)
  */
 router.put("/projects/:id/progress", verifyToken, requireWardExecOrContractor, async (req, res) => {
   try {
-    const { id } = req.params;
+    const projectId = parseProjectId(req.params.id);
     const { progress, status, remarks } = req.body;
 
-    const projectDocRef = adminDb.collection("projects").doc(String(id));
-    const snap = await projectDocRef.get();
-
-    if (!snap.exists) {
+    const { rows } = projectId ? await query("SELECT * FROM projects WHERE id = $1", [projectId]) : { rows: [] };
+    const project = rows[0];
+    if (!project) {
       return res.status(404).json({ error: "Project not found." });
     }
 
-    const project = snap.data();
-
-    // If caller is CONTRACTOR, ensure they are assigned to this project
     if (req.user.role === "CONTRACTOR") {
-      if (project.contractorId && project.contractorId !== req.user.uid) {
+      if (project.contractor_id && project.contractor_id !== req.user.uid) {
         return res.status(403).json({ error: "Forbidden: You are not assigned to this project." });
       }
     }
 
-    const updates = {
-      updatedAt: new Date().toISOString(),
-      lastReportedBy: req.user.displayName || req.user.email || req.user.role,
-    };
+    const sets = ["updated_at = NOW()", "last_reported_by = $2"];
+    const params = [projectId, req.user.displayName || req.user.email || req.user.role];
+    const updatedFields = { lastReportedBy: params[1] };
 
     if (progress !== undefined) {
-      updates.progress = Math.min(100, Math.max(0, Number(progress)));
+      const p = Math.min(100, Math.max(0, Math.round(Number(progress)) || 0));
+      params.push(p);
+      sets.push(`progress = $${params.length}`);
+      updatedFields.progress = p;
     }
     if (status) {
-      updates.status = String(status).toUpperCase();
+      const s = String(status).toUpperCase();
+      params.push(s);
+      sets.push(`status = $${params.length}`);
+      updatedFields.status = s;
     }
     if (remarks !== undefined) {
-      updates.contractorRemarks = String(remarks);
+      params.push(String(remarks));
+      sets.push(`contractor_remarks = $${params.length}`);
+      updatedFields.contractorRemarks = String(remarks);
     }
 
-    await projectDocRef.update(updates);
+    const { rows: saved } = await query(
+      `UPDATE projects SET ${sets.join(", ")} WHERE id = $1 RETURNING updated_at`,
+      params
+    );
+    updatedFields.updatedAt = saved[0].updated_at.toISOString();
 
-    return res.json({
-      message: "Project progress updated successfully.",
-      updatedFields: updates,
-    });
+    return res.json({ message: "Project progress updated successfully.", updatedFields });
   } catch (error) {
     console.error("[ExecutiveRoutes] Error updating progress:", error);
     return res.status(500).json({ error: "Failed to update progress.", details: error.message });
