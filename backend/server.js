@@ -120,21 +120,30 @@ app.put("/api/projects/:id", verifyToken, requireWardExecOrContractor, async (re
         return res.status(400).json({ error: "A site progress photo is required to save milestone progress." });
       }
     } else if (req.user.role === "WARD_EXEC") {
-      const projWard = extractWardNumber(targetProject);
+      const match = typeof targetProject.ward === "string" ? targetProject.ward.match(/(\d+)/) : null;
+      const projWard = targetProject.wardNumber || (match ? Number(match[1]) : null);
       if (projWard && Number(req.user.wardNumber) !== projWard) {
         return res.status(403).json({ error: "Forbidden: You can only update projects in your assigned ward." });
       }
     }
 
-    const updates = { updatedAt: new Date().toISOString() };
+    const sets = ["updated_at = NOW()"];
+    const params = [projectId];
+    const updates = {};
+    const set = (col, key, value) => {
+      params.push(value);
+      sets.push(`${col} = $${params.length}`);
+      updates[key] = value;
+    };
+
     if (progress !== undefined) {
-      updates.progress = Math.min(100, Math.max(0, Number(progress)));
+      set("progress", "progress", Math.min(100, Math.max(0, Math.round(Number(progress)) || 0)));
     }
     if (status) {
-      updates.status = String(status).toUpperCase();
+      set("status", "status", String(status).toUpperCase());
     }
     if (remarks !== undefined) {
-      updates.contractorRemarks = String(remarks);
+      set("contractor_remarks", "contractorRemarks", String(remarks));
     }
     if (typeof imageUrl === "string" && imageUrl.trim()) {
       const trimmedImg = imageUrl.trim();
@@ -146,87 +155,104 @@ app.put("/api/projects/:id", verifyToken, requireWardExecOrContractor, async (re
       if (trimmedImg.length > 750000) {
         return res.status(400).json({ error: "Progress photo is too large. Please choose a smaller image." });
       }
-      updates.imageUrl = trimmedImg;
-      updates.lastProgressPhotoAt = new Date().toISOString();
+      set("image_url", "imageUrl", trimmedImg);
+      sets.push("last_progress_photo_at = NOW()");
     }
 
-    await docRef.set(updates, { merge: true });
+    const { rows: saved } = await query(
+      `UPDATE projects SET ${sets.join(", ")} WHERE id = $1 RETURNING *`,
+      params
+    );
 
-    res.json({ message: "Project updated successfully", project: { ...targetProject, ...updates } });
+    res.json({ message: "Project updated successfully", project: projectToApi(saved[0]) });
   } catch (err) {
     console.error("[Server] Error updating project:", err);
     res.status(500).json({ error: "Failed to update project" });
   }
 });
 
-// GET /api/grievances - Retrieve grievances from Firestore (Staff / Ward Exec / Admin only)
+// GET /api/grievances - Retrieve grievances (Staff / Ward Exec / Admin only)
 app.get("/api/grievances", verifyToken, requireWardExec, async (req, res) => {
   try {
-    const { adminDb } = require("./firebaseAdmin");
     const requestedWard = req.query.wardNumber ? Number(req.query.wardNumber) : null;
     const effectiveWard =
       req.user.role === "SUPER_ADMIN" ? requestedWard : Number(req.user.wardNumber) || requestedWard;
 
-    let q = adminDb.collection("grievances");
-    if (effectiveWard) {
-      q = q.where("wardNumber", "==", effectiveWard);
-    }
-    const snap = await q.get();
-    const list = [];
-    snap.forEach((doc) => list.push({ id: doc.id, ...doc.data() }));
-    list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-    res.json(list);
+    const { rows } = effectiveWard
+      ? await query("SELECT * FROM grievances WHERE ward_number = $1 ORDER BY created_at DESC", [effectiveWard])
+      : await query("SELECT * FROM grievances ORDER BY created_at DESC");
+    res.json(rows.map(grievanceToApi));
   } catch (err) {
     console.error("[Server] Error fetching grievances:", err);
     res.status(500).json({ error: "Failed to fetch grievances" });
   }
 });
 
-// POST /api/grievances - Submit new citizen grievance and persist to Firestore
+// POST /api/grievances - Submit new citizen grievance (public)
 app.post("/api/grievances", async (req, res) => {
   try {
-    const { adminDb } = require("./firebaseAdmin");
     const { projectId, projectTitle, ward, wardNumber, name, phone, issueType, description } = req.body;
-    const parsedWardNum =
+    const parsedWardNum = validWard(
       Number(wardNumber) ||
-      (typeof ward === "string" && ward.match(/(\d+)/) ? Number(ward.match(/(\d+)/)[1]) : null);
-    const id = `GRV-${Date.now().toString().slice(-6)}`;
-    const newGrievance = {
-      id,
-      projectId: projectId ? String(projectId) : null,
-      projectTitle: projectTitle || "Civic Project",
-      ward: ward || (parsedWardNum ? `Ward ${parsedWardNum < 10 ? "0" + parsedWardNum : parsedWardNum}` : "General"),
-      wardNumber: parsedWardNum,
-      name: name || "Anonymous Citizen",
-      phone: phone || "N/A",
-      issueType: issueType || "General Issue",
-      description: description || "",
-      status: "OPEN",
-      createdAt: new Date().toISOString(),
-    };
-    await adminDb.collection("grievances").doc(id).set(newGrievance);
-    res.status(201).json(newGrievance);
+        (typeof ward === "string" && ward.match(/(\d+)/) ? Number(ward.match(/(\d+)/)[1]) : null)
+    );
+    const pid = parseProjectId(projectId);
+
+    const values = [
+      pid,
+      projectTitle || "Civic Project",
+      ward || (parsedWardNum ? `Ward ${parsedWardNum < 10 ? "0" + parsedWardNum : parsedWardNum}` : "General"),
+      parsedWardNum,
+      name || "Anonymous Citizen",
+      phone || "N/A",
+      issueType || "General Issue",
+      description || "",
+    ];
+
+    // id format GRV-xxxxxx; retry with a fresh suffix on the rare collision
+    let row;
+    for (let attempt = 0; attempt < 5 && !row; attempt++) {
+      const suffix =
+        attempt === 0
+          ? Date.now().toString().slice(-6)
+          : String(Math.floor(Math.random() * 1e6)).padStart(6, "0");
+      const { rows } = await query(
+        `INSERT INTO grievances (id, project_id, project_title, ward, ward_number, name, phone, issue_type,
+                                 description, status)
+         VALUES ($1, (SELECT id FROM projects WHERE id = $2), $3, $4, $5, $6, $7, $8, $9, 'OPEN')
+         ON CONFLICT (id) DO NOTHING
+         RETURNING *`,
+        [`GRV-${suffix}`, ...values]
+      );
+      row = rows[0];
+    }
+    if (!row) throw new Error("Could not allocate a grievance id.");
+
+    const out = grievanceToApi(row);
+    // Keep the submitted projectId in the response even if the project no longer exists
+    if (!out.projectId && projectId) out.projectId = String(projectId);
+    res.status(201).json(out);
   } catch (err) {
     console.error("[Server] Error registering grievance:", err);
     res.status(500).json({ error: "Failed to register grievance" });
   }
 });
 
-// PATCH /api/grievances/:id/status - Update grievance status in Firestore (Staff / Ward Exec / Admin only)
+// PATCH /api/grievances/:id/status - Update grievance status (Staff / Ward Exec / Admin only)
 app.patch("/api/grievances/:id/status", verifyToken, requireWardExec, async (req, res) => {
   try {
-    const { adminDb } = require("./firebaseAdmin");
     const { id } = req.params;
     const { status } = req.body;
-    const docRef = adminDb.collection("grievances").doc(String(id));
-    const snap = await docRef.get();
-    if (!snap.exists) {
+    const { rows } = await query("SELECT * FROM grievances WHERE id = $1", [String(id)]);
+    if (!rows[0]) {
       return res.status(404).json({ error: "Grievance not found" });
     }
-    const grv = snap.data();
-    const updatedStatus = status ? String(status).toUpperCase() : grv.status;
-    await docRef.set({ status: updatedStatus, updatedAt: new Date().toISOString() }, { merge: true });
-    res.json({ message: "Grievance status updated", grievance: { ...grv, status: updatedStatus } });
+    const updatedStatus = status ? String(status).toUpperCase() : rows[0].status;
+    const { rows: saved } = await query(
+      "UPDATE grievances SET status = $2 WHERE id = $1 RETURNING *",
+      [String(id), updatedStatus]
+    );
+    res.json({ message: "Grievance status updated", grievance: grievanceToApi(saved[0]) });
   } catch (err) {
     console.error("[Server] Error updating grievance status:", err);
     res.status(500).json({ error: "Failed to update grievance status" });
