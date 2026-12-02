@@ -33,20 +33,15 @@ app.use(
 );
 app.use(express.json({ limit: "2mb" }));
 
-// Helper: normalize ward string/number for strict per-ward matching
-function extractWardNumber(project) {
-  if (project && project.wardNumber !== undefined && project.wardNumber !== null) {
-    const n = Number(project.wardNumber);
-    if (Number.isInteger(n) && n > 0) return n;
-  }
-  if (project && typeof project.ward === "string") {
-    const match = project.ward.match(/(\d+)/);
-    if (match) return Number(match[1]);
-  }
-  return null;
-}
+const { query } = require("./db");
+const { projectToApi, grievanceToApi, parseProjectId, validWard } = require("./db/mappers");
 
-// GET /api/projects - Returns list of civic infrastructure projects strictly from Firestore
+// Effective ward of a project/grievance row: ward_number, else the digits in the "Ward 04" label
+const WARD_EXPR = "COALESCE(ward_number, NULLIF(SUBSTRING(ward FROM '(\\d+)'), '')::int)";
+
+const escapeLike = (s) => s.replace(/[\\%_]/g, (c) => "\\" + c);
+
+// GET /api/projects - Returns list of civic infrastructure projects
 app.get("/api/projects", async (req, res) => {
   try {
     const rawWard = req.query.ward ? String(req.query.ward).trim() : "";
@@ -55,89 +50,69 @@ app.get("/api/projects", async (req, res) => {
     const rawSector = req.query.sector ? String(req.query.sector).trim() : "";
     const rawQ = req.query.q ? String(req.query.q).trim() : "";
 
-    const { adminDb } = require("./firebaseAdmin");
-    const firestoreSnap = await adminDb.collection("projects").get();
-    const allProjects = [];
-    firestoreSnap.forEach((doc) => {
-      allProjects.push({ id: doc.id, ...doc.data() });
-    });
-
-    // Sort newest first
-    allProjects.sort((a, b) => {
-      const timeA = a.createdAt ? new Date(a.createdAt).getTime() : Number(a.id) || 0;
-      const timeB = b.createdAt ? new Date(b.createdAt).getTime() : Number(b.id) || 0;
-      return timeB - timeA;
-    });
-
-    let filtered = allProjects;
+    const where = [];
+    const params = [];
+    const add = (sql, value) => {
+      params.push(value);
+      where.push(sql.replace(/\?/g, `$${params.length}`));
+    };
 
     if (rawWardNumber && Number.isInteger(rawWardNumber)) {
-      filtered = filtered.filter((p) => extractWardNumber(p) === rawWardNumber);
+      add(`${WARD_EXPR} = ?`, rawWardNumber);
     } else if (rawWard && rawWard.toLowerCase() !== "all") {
       const requestedNumMatch = rawWard.match(/(\d+)/);
-      const requestedNum = requestedNumMatch ? Number(requestedNumMatch[1]) : null;
-      filtered = filtered.filter((p) => {
-        if (requestedNum !== null) {
-          return extractWardNumber(p) === requestedNum;
-        }
-        return p.ward && p.ward.toLowerCase() === rawWard.toLowerCase();
-      });
+      if (requestedNumMatch) {
+        add(`${WARD_EXPR} = ?`, Number(requestedNumMatch[1]));
+      } else {
+        add("LOWER(ward) = LOWER(?)", rawWard);
+      }
     }
 
     if (rawStatus && rawStatus.toLowerCase() !== "all") {
-      filtered = filtered.filter(
-        (p) => p.status && p.status.toUpperCase() === rawStatus.toUpperCase()
-      );
+      add("UPPER(status) = UPPER(?)", rawStatus);
     }
 
     if (rawSector && rawSector.toLowerCase() !== "all") {
-      filtered = filtered.filter(
-        (p) => p.sector && p.sector.toLowerCase() === rawSector.toLowerCase()
-      );
+      add("LOWER(sector) = LOWER(?)", rawSector);
     }
 
     if (rawQ) {
-      const query = rawQ.toLowerCase();
-      filtered = filtered.filter(
-        (p) =>
-          (p.title && p.title.toLowerCase().includes(query)) ||
-          (p.contractor && p.contractor.toLowerCase().includes(query)) ||
-          (p.location && p.location.toLowerCase().includes(query)) ||
-          (p.description && p.description.toLowerCase().includes(query)) ||
-          (p.ward && p.ward.toLowerCase().includes(query)) ||
-          (p.sector && p.sector.toLowerCase().includes(query))
+      add(
+        "(title ILIKE ? OR contractor ILIKE ? OR location ILIKE ? OR description ILIKE ? OR ward ILIKE ? OR sector ILIKE ?)",
+        `%${escapeLike(rawQ)}%`
       );
     }
 
-    res.json(filtered);
+    const { rows } = await query(
+      `SELECT * FROM projects ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY created_at DESC, id DESC`,
+      params
+    );
+    res.json(rows.map(projectToApi));
   } catch (error) {
-    console.error("[Server] Error retrieving projects from Firestore:", error);
-    res
-      .status(500)
-      .json({ error: "Internal server error while retrieving projects." });
+    console.error("[Server] Error retrieving projects:", error);
+    res.status(500).json({ error: "Internal server error while retrieving projects." });
   }
 });
 
 // PUT /api/projects/:id - Update project progress and status (Staff / Ward Exec / Contractor / Admin)
 app.put("/api/projects/:id", verifyToken, requireWardExecOrContractor, async (req, res) => {
   try {
-    const { id } = req.params;
+    const projectId = parseProjectId(req.params.id);
     const { progress, status, remarks, imageUrl } = req.body;
-    const { adminDb } = require("./firebaseAdmin");
-    const docRef = adminDb.collection("projects").doc(String(id));
-    const snap = await docRef.get();
 
-    if (!snap.exists) {
+    const { rows } = projectId ? await query("SELECT * FROM projects WHERE id = $1", [projectId]) : { rows: [] };
+    const targetRow = rows[0];
+    if (!targetRow) {
       return res.status(404).json({ error: "Project not found" });
     }
-
-    const targetProject = snap.data();
+    const targetProject = projectToApi(targetRow);
 
     // Role check: Contractor can only update their assigned project and must attach a progress photo
     if (req.user.role === "CONTRACTOR") {
       const isAssigned =
         (targetProject.contractorId && targetProject.contractorId === req.user.uid) ||
-        (targetProject.contractorEmail && targetProject.contractorEmail === req.user.email);
+        (targetProject.contractorEmail &&
+          targetProject.contractorEmail.toLowerCase() === String(req.user.email || "").toLowerCase());
       if (!isAssigned) {
         return res.status(403).json({ error: "Forbidden: You are not assigned to this project." });
       }
