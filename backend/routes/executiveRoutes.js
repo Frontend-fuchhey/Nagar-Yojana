@@ -1,16 +1,15 @@
 const express = require("express");
-const crypto = require("crypto");
-const { admin, adminAuth, adminDb } = require("../firebaseAdmin");
-const {
-  verifyToken,
-  requireWardExec,
-  requireContractor,
-  requireWardExecOrContractor,
-} = require("../middleware/authMiddleware");
+const { query, withTransaction } = require("../db");
+const { verifyToken, requireWardExec, requireWardExecOrContractor } = require("../middleware/authMiddleware");
 const { sendContractorCredentials } = require("../services/emailService");
 const { generateTemporaryPassword } = require("../utils/passwordHelper");
+const { hashPassword, newUid } = require("../utils/authHelper");
+const { userToApi, projectToApi, parseProjectId, validWard } = require("../db/mappers");
 
 const router = express.Router();
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const isValidDate = (s) => DATE_RE.test(s) && !Number.isNaN(Date.parse(s));
 
 /**
  * POST /api/executive/create-project
@@ -29,8 +28,14 @@ router.post("/create-project", verifyToken, requireWardExec, async (req, res) =>
     }
 
     const cleanStartDate = typeof startDate === "string" ? startDate.trim() : "";
-    const cleanEndDate = typeof endDate === "string" ? endDate.trim() : (targetDate || date || "").trim();
+    const cleanEndDate = typeof endDate === "string" ? endDate.trim() : String(targetDate || date || "").trim();
 
+    if (cleanStartDate && !isValidDate(cleanStartDate)) {
+      return res.status(400).json({ error: "Start date must be a valid date (YYYY-MM-DD)." });
+    }
+    if (cleanEndDate && !isValidDate(cleanEndDate)) {
+      return res.status(400).json({ error: "End date must be a valid date (YYYY-MM-DD)." });
+    }
     if (cleanStartDate && cleanEndDate && cleanEndDate < cleanStartDate) {
       return res.status(400).json({ error: "End date cannot be earlier than start date." });
     }
@@ -52,63 +57,64 @@ router.post("/create-project", verifyToken, requireWardExec, async (req, res) =>
     // Ward is strictly tied to logged-in Ward Executive unless Super Admin
     let wardNumber = req.user.wardNumber;
     if (req.user.role === "SUPER_ADMIN" && req.body.wardNumber) {
-      wardNumber = Number(req.body.wardNumber);
+      wardNumber = validWard(req.body.wardNumber);
+      if (!wardNumber) {
+        return res.status(400).json({ error: "wardNumber must be an integer from 1 to 19." });
+      }
     }
-    wardNumber = Number(wardNumber) || 4;
+    wardNumber = validWard(wardNumber) || 4;
 
     const wardFormatted = `Ward ${wardNumber < 10 ? "0" + wardNumber : wardNumber}`;
     const cleanTitle = title.trim();
-    const cleanSector = sector ? sector.trim() : "Roads & Drainage";
-    const cleanLocation = location ? location.trim() : `Ward ${wardNumber}, Biratnagar`;
+    const cleanSector = sector ? String(sector).trim() : "Roads & Drainage";
+    const cleanLocation = location ? String(location).trim() : `Ward ${wardNumber}, Biratnagar`;
     const cleanBudget = String(budget).trim();
     const cleanTargetDate = cleanEndDate || "TBD";
     const cleanDescription = (description || `Infrastructure development project in ${wardFormatted}`).trim();
 
-    const newId = Date.now();
-    const projectData = {
-      id: newId,
-      title: cleanTitle,
-      status: "ACTIVE",
-      location: cleanLocation,
-      contractor: "Pending Appointment",
-      contractorId: null,
-      contractorEmail: null,
-      description: cleanDescription,
-      budget: cleanBudget,
-      progress: 0,
-      sector: cleanSector,
-      ward: wardFormatted,
-      wardNumber: wardNumber,
-      featured: false,
-      startDate: cleanStartDate || null,
-      endDate: cleanEndDate || null,
-      date: cleanTargetDate,
-      dateLabel: "Target Completion",
-      imageUrl: cleanImageUrl,
-      createdAt: new Date().toISOString(),
-      createdBy: req.user.email || req.user.uid,
-    };
+    // id = Date.now(); bump on the rare same-millisecond collision.
+    let newId = Date.now();
+    let row;
+    for (let attempt = 0; attempt < 5 && !row; attempt++, newId++) {
+      const { rows } = await query(
+        `INSERT INTO projects (id, title, status, location, contractor, contractor_id, contractor_email, description,
+                               budget, progress, sector, ward, ward_number, featured, start_date, end_date, date,
+                               date_label, image_url, created_by)
+         VALUES ($1, $2, 'ACTIVE', $3, 'Pending Appointment', NULL, NULL, $4, $5, 0, $6, $7, $8, FALSE, $9, $10, $11,
+                 'Target Completion', $12, $13)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING *`,
+        [
+          newId,
+          cleanTitle,
+          cleanLocation,
+          cleanDescription,
+          cleanBudget,
+          cleanSector,
+          wardFormatted,
+          wardNumber,
+          cleanStartDate || null,
+          cleanEndDate || null,
+          cleanTargetDate,
+          cleanImageUrl,
+          req.user.email || req.user.uid,
+        ]
+      );
+      row = rows[0];
+    }
+    if (!row) throw new Error("Could not allocate a project id.");
 
-    // Save to Firestore projects collection
-    await adminDb.collection("projects").doc(String(newId)).set(projectData);
-
-    return res.status(201).json({
-      message: "Project successfully created.",
-      project: projectData,
-    });
+    return res.status(201).json({ message: "Project successfully created.", project: projectToApi(row) });
   } catch (error) {
     console.error("[ExecutiveRoutes] Error creating project:", error);
-    return res.status(500).json({
-      error: "Failed to create project.",
-      details: error.message,
-    });
+    return res.status(500).json({ error: "Failed to create project.", details: error.message });
   }
 });
 
 /**
  * POST /api/executive/provision-contractor
  * Appoints and provisions a civic contractor for a project within the executive's ward.
- * Dispatches onboarding email via Resend with exact specifications:
+ * Dispatches onboarding email via Resend:
  * - Sender strictly: "Nagar Yojana <admin@shrawankarki.com.np>"
  * - Subject: "Ward {Ward Number} | {Project Title} - Contractor Assignment"
  */
@@ -119,7 +125,6 @@ router.post("/provision-contractor", verifyToken, requireWardExec, async (req, r
     const rawPhone = req.body.phone || req.body.number;
     const rawProjectId = req.body.projectId;
 
-    // 1. Validation
     if (!rawEmail || typeof rawEmail !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail.trim())) {
       return res.status(400).json({ error: "A valid contractor email address is required." });
     }
