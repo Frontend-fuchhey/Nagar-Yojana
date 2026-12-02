@@ -135,110 +135,91 @@ router.post("/provision-contractor", verifyToken, requireWardExec, async (req, r
       return res.status(400).json({ error: "Assigned Project ID is required." });
     }
 
+    const projectId = parseProjectId(rawProjectId);
+    if (!projectId) {
+      return res.status(400).json({ error: "Assigned Project ID is invalid." });
+    }
+
     const cleanEmail = rawEmail.trim().toLowerCase();
     const cleanName = rawName.trim();
     const cleanPhone = rawPhone ? String(rawPhone).trim() : null;
-    const projectIdStr = String(rawProjectId);
+    const projectIdStr = String(projectId);
 
-    // 2. Fetch Project details from Firestore
-    let projectDocRef = adminDb.collection("projects").doc(projectIdStr);
-    let projectSnap = await projectDocRef.get();
-    let projectData = projectSnap.exists ? projectSnap.data() : null;
+    const { rows: projRows } = await query("SELECT * FROM projects WHERE id = $1", [projectId]);
+    const projectData = projRows[0];
+    if (!projectData) {
+      return res.status(404).json({ error: "Assigned project not found." });
+    }
 
-    // Ward number determination
+    // Ward Executives can only appoint contractors to projects in their own ward
+    if (
+      req.user.role === "WARD_EXEC" &&
+      projectData.ward_number &&
+      Number(projectData.ward_number) !== Number(req.user.wardNumber)
+    ) {
+      return res.status(403).json({ error: "You can only appoint contractors to projects in your assigned ward." });
+    }
+
     let wardNumber = req.user.wardNumber;
-    if (projectData && projectData.wardNumber) {
-      wardNumber = Number(projectData.wardNumber);
+    if (projectData.ward_number) {
+      wardNumber = Number(projectData.ward_number);
     } else if (req.user.role === "SUPER_ADMIN" && req.body.wardNumber) {
       wardNumber = Number(req.body.wardNumber);
     }
-    wardNumber = Number(wardNumber) || 4;
+    wardNumber = validWard(wardNumber) || 4;
 
-    const projectTitle = projectData?.title || req.body.projectTitle || "Civic Infrastructure Project";
+    const projectTitle = projectData.title || req.body.projectTitle || "Civic Infrastructure Project";
 
-    // 3. Calculate sequential Contractor ID for this ward: CON-{wardNumber}-{seq}
-    const existingContractorsSnap = await adminDb
-      .collection("users")
-      .where("role", "==", "CONTRACTOR")
-      .where("wardNumber", "==", wardNumber)
-      .get();
-
-    const seqNumber = existingContractorsSnap.size + 1;
-    const contractorId = `CON-${wardNumber}-${seqNumber}`;
-
-    // 4. Generate secure, copy-friendly temporary password
     const tempPassword = generateTemporaryPassword(10);
+    const passwordHash = await hashPassword(tempPassword);
+    const uid = newUid();
 
-    // 5. Create user in Firebase Auth
-    let userRecord;
+    let contractorId;
     try {
-      userRecord = await adminAuth.createUser({
-        email: cleanEmail,
-        password: tempPassword,
-        displayName: cleanName,
+      contractorId = await withTransaction(async (client) => {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`CON-${wardNumber}`]);
+        const { rows } = await client.query(
+          `SELECT COALESCE(MAX(NULLIF(SUBSTRING(contractor_id FROM '-(\\d+)$'), '')::int), 0) AS max_seq
+             FROM users WHERE role = 'CONTRACTOR' AND ward_number = $1`,
+          [wardNumber]
+        );
+        const id = `CON-${wardNumber}-${rows[0].max_seq + 1}`;
+
+        await client.query(
+          `INSERT INTO users (uid, email, password_hash, company_name, full_name, display_name, phone, role, ward_number,
+                              contractor_id, project_id, project_title, appointed_by, is_active, must_change_password)
+           VALUES ($1, $2, $3, $4, $4, $4, $5, 'CONTRACTOR', $6, $7, $8, $9, $10, TRUE, TRUE)`,
+          [
+            uid,
+            cleanEmail,
+            passwordHash,
+            cleanName,
+            cleanPhone,
+            wardNumber,
+            id,
+            projectId,
+            projectTitle,
+            req.user.uid || req.user.email || "Ward Executive",
+          ]
+        );
+
+        await client.query(
+          `UPDATE projects
+              SET contractor_id = $2, contractor = $3, contractor_email = $4, contractor_phone = $5
+            WHERE id = $1`,
+          [projectId, uid, cleanName, cleanEmail, cleanPhone]
+        );
+
+        await client.query("DELETE FROM login_lockouts WHERE email = $1", [cleanEmail]);
+        return id;
       });
-    } catch (authError) {
-      if (authError.code === "auth/email-already-exists") {
-        return res.status(409).json({
-          error: `A user account with email '${cleanEmail}' already exists.`,
-        });
-      }
-      throw authError;
-    }
-
-    // 6. Set custom claims & write Firestore user profile
-    try {
-      await adminAuth.setCustomUserClaims(userRecord.uid, {
-        role: "CONTRACTOR",
-        wardNumber,
-        contractorId,
-        projectId: projectIdStr,
-      });
-
-      const userDocData = {
-        uid: userRecord.uid,
-        contractorId,
-        email: cleanEmail,
-        companyName: cleanName,
-        fullName: cleanName,
-        phone: cleanPhone,
-        role: "CONTRACTOR",
-        wardNumber,
-        projectId: projectIdStr,
-        projectTitle,
-        isActive: true,
-        mustChangePassword: true,
-        appointedBy: req.user.uid || req.user.email || "Ward Executive",
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      };
-
-      await adminDb.collection("users").doc(userRecord.uid).set(userDocData);
-
-      // 7. Update Project document with contractor assignment
-      await projectDocRef.set(
-        {
-          contractorId: userRecord.uid,
-          contractor: cleanName,
-          contractorEmail: cleanEmail,
-          contractorPhone: cleanPhone,
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      );
-
-      // Clear any prior lockout record for this email
-      try {
-        await adminDb.collection("loginLockouts").doc(cleanEmail).delete();
-      } catch (lErr) {}
     } catch (err) {
-      // Rollback auth user if database writes fail
-      try {
-        await adminAuth.deleteUser(userRecord.uid);
-      } catch (delErr) {}
+      if (err.code === "23505") {
+        return res.status(409).json({ error: `A user account with email '${cleanEmail}' already exists.` });
+      }
       throw err;
     }
 
-    // 8. Dispatch official onboarding email via Resend
     let emailDispatched = true;
     try {
       await sendContractorCredentials({
@@ -258,7 +239,7 @@ router.post("/provision-contractor", verifyToken, requireWardExec, async (req, r
 
     return res.status(201).json({
       message: "Contractor successfully appointed and provisioned.",
-      uid: userRecord.uid,
+      uid,
       contractorId,
       wardNumber,
       projectId: projectIdStr,
@@ -266,10 +247,7 @@ router.post("/provision-contractor", verifyToken, requireWardExec, async (req, r
     });
   } catch (error) {
     console.error("[ExecutiveRoutes] Error provisioning contractor:", error);
-    return res.status(500).json({
-      error: "Failed to provision contractor.",
-      details: error.message,
-    });
+    return res.status(500).json({ error: "Failed to provision contractor.", details: error.message });
   }
 });
 
@@ -279,16 +257,15 @@ router.post("/provision-contractor", verifyToken, requireWardExec, async (req, r
  */
 router.get("/contractors", verifyToken, requireWardExec, async (req, res) => {
   try {
-    let q = adminDb.collection("users").where("role", "==", "CONTRACTOR");
+    let rows;
     if (req.user.role !== "SUPER_ADMIN" && req.user.wardNumber) {
-      q = q.where("wardNumber", "==", Number(req.user.wardNumber));
+      ({ rows } = await query("SELECT * FROM users WHERE role = 'CONTRACTOR' AND ward_number = $1", [
+        Number(req.user.wardNumber),
+      ]));
+    } else {
+      ({ rows } = await query("SELECT * FROM users WHERE role = 'CONTRACTOR'"));
     }
-
-    const snap = await q.get();
-    const contractors = [];
-    snap.forEach((doc) => contractors.push(doc.data()));
-
-    return res.json({ contractors });
+    return res.json({ contractors: rows.map(userToApi) });
   } catch (error) {
     console.error("[ExecutiveRoutes] Error listing contractors:", error);
     return res.status(500).json({ error: "Failed to list contractors.", details: error.message });
