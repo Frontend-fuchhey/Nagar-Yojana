@@ -1384,7 +1384,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       .trim()
       .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '');
 
-    // 1. Verify old/current password directly against Firebase Auth (never stored in frontend)
+    // 1. Verify old/current password directly against the server (never stored in frontend)
     try {
       const credential = EmailAuthProvider.credential(currentUser.email, cleanCurrent);
       await reauthenticateWithCredential(currentUser, credential);
@@ -1456,7 +1456,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     setSystemToggling(true);
     setActionFeedback(null);
     try {
-      // 1. Primary Authority: Backend REST API using Firebase Admin SDK (avoids client-side permission issues)
+      // 1. Primary Authority: Backend REST API
       const token = currentUser ? await currentUser.getIdToken() : '';
       const res = await fetch(`${API_BASE}/api/admin/toggle-system-status`, {
         method: 'POST',
@@ -1470,23 +1470,6 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data.error || 'Failed to update system status on backend.');
-      }
-
-      // 2. Secondary: Best-effort local client Firestore sync
-      try {
-        await setDoc(
-          doc(db, 'systemSettings', 'maintenance'),
-          {
-            systemActive: nextState,
-            maintenanceMode: !nextState,
-            updatedAt: new Date().toISOString(),
-            updatedBy: currentUser?.email || 'SUPER_ADMIN',
-          },
-          { merge: true }
-        );
-      } catch (clientErr) {
-        // Backend Admin SDK already wrote to Firestore and triggers onSnapshot across all clients
-        console.warn('Client Firestore direct write skipped (backend Admin SDK updated Firestore successfully):', clientErr.message);
       }
 
       setSystemActive(nextState);
@@ -1739,7 +1722,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     return `CON-${ward}-${sameWard.length + 1}`;
   }, [userProfile?.wardNumber, wardContractors]);
 
-  // Helper: Compress and convert uploaded project photo into a compact JPEG data URL for Firestore
+  // Helper: Compress and convert uploaded project photo into a compact JPEG data URL for the database
   const handleProjectImageSelect = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -2821,7 +2804,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                   <p className="text-[11px] text-[#156947]">
                     {provisionSuccess.emailSent
                       ? `Credentials and temporary password dispatched to ${provisionSuccess.email}`
-                      : `Created user ${provisionSuccess.email} in Firebase Auth system.`}
+                      : `Created user ${provisionSuccess.email} in the municipal account system.`}
                   </p>
                 </div>
               )}
@@ -3348,7 +3331,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                       <p className="text-[11px] text-[#156947]">
                         {adminProvisionSuccess.emailSent
                           ? `Official credentials email dispatched to ${adminProvisionSuccess.email}.`
-                          : `Account created in Firebase Auth system.`}
+                          : `Account created in the municipal account system.`}
                       </p>
                     </div>
                   )}
