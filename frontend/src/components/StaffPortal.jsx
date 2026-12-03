@@ -1186,7 +1186,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
         console.warn('Lockout status check unavailable:', statusErr.message);
       }
 
-      // 2. Mark session active BEFORE Firebase sign-in so onAuthStateChanged never signs out the fresh session
+      // 2. Mark session active BEFORE sign-in so onAuthStateChanged never signs out the fresh session
       isSigningInRef.current = true;
       sessionStorage.setItem('staff_session_active', '1');
       localStorage.setItem('staff_last_active', String(Date.now()));
@@ -1198,14 +1198,14 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
         .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '');
       const cred = await signInWithEmailAndPassword(auth, email, cleanPassword);
 
-      // Resolve role immediately from token claims & Firestore profile
+      // Resolve role immediately from token claims & database profile
       const tokenResult = await cred.user.getIdTokenResult(true);
       let detectedRole = tokenResult.claims?.role;
       let profileData = {};
       try {
-        const userDocSnap = await getDoc(doc(db, 'users', cred.user.uid));
-        if (userDocSnap.exists()) {
-          profileData = userDocSnap.data();
+        const fetchedProfile = cred.user.profile || (await fetchMyProfile(cred.user));
+        if (fetchedProfile) {
+          profileData = fetchedProfile;
           if (!detectedRole && profileData.role) {
             detectedRole = profileData.role;
           }
@@ -1231,11 +1231,8 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       // 2b. Check if system maintenance break is active (freezes all except SUPER_ADMIN)
       let isSystemPaused = !systemActiveRef.current;
       try {
-        const maintSnap = await getDoc(doc(db, 'systemSettings', 'maintenance'));
-        if (maintSnap.exists()) {
-          const mData = maintSnap.data();
-          isSystemPaused = mData.systemActive === false || mData.maintenanceMode === true;
-        }
+        const mData = await fetchSystemStatus();
+        isSystemPaused = mData.systemActive === false || mData.maintenanceMode === true;
       } catch (e) {}
 
       if (isSystemPaused && resolvedRole !== 'SUPER_ADMIN') {
@@ -1307,12 +1304,17 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
         err.code === 'auth/wrong-password' ||
         err.code === 'auth/user-not-found';
 
-      if (err.code === 'auth/operation-not-allowed') {
-        msg = 'Email/Password sign-in is disabled in Firebase Console. Please enable Email/Password under Authentication → Sign-in method in the Firebase Console.';
+      if (err.code === 'auth/account-locked' && err.lockStatus?.lockedUntil) {
+        setLockInfo({ email: emailKey, until: err.lockStatus.lockedUntil });
+        msg = lockMessage(err.lockStatus.lockedUntil);
+      } else if (err.code === 'auth/user-disabled') {
+        msg = 'This account has been deactivated. Please contact the Super Admin.';
+      } else if (err.code === 'auth/network-request-failed') {
+        msg = 'Could not reach the municipal server. Please check your connection and try again.';
       } else if (wrongCredentials) {
         msg = 'Incorrect email or password.';
         try {
-          const status = await callAuthApi('record-failure', { email: emailKey });
+          const status = err.lockStatus || (await callAuthApi('lockout-status', { email: emailKey }));
           if (status.locked) {
             setLockInfo({ email: emailKey, until: status.lockedUntil });
             msg = lockMessage(status.lockedUntil);
@@ -1354,7 +1356,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       throw new Error(data.error || 'Failed to update password.');
     }
 
-    // Re-authenticate silently with the new password so the active Firebase session stays valid
+    // Re-authenticate silently with the new password so the active session stays valid
     isSigningInRef.current = true;
     try {
       await setPersistence(auth, browserSessionPersistence);
@@ -1369,7 +1371,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     setUserProfile((prev) => (prev ? { ...prev, mustChangePassword: false } : prev));
   };
 
-  // Handler: Profile Password Change (Requires verifying current password against Firebase Auth first)
+  // Handler: Profile Password Change (Requires verifying current password against the server first)
   const handleChangeProfilePassword = async (currentPassword, newPassword) => {
     if (!currentUser || !currentUser.email) {
       throw new Error('Session expired. Please sign in again.');
