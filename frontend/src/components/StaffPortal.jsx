@@ -1,24 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
-  signInWithEmailAndPassword,
-  signOut,
-  onAuthStateChanged,
-  setPersistence,
-  browserSessionPersistence,
-  sendPasswordResetEmail,
-  EmailAuthProvider,
-  reauthenticateWithCredential,
-} from 'firebase/auth';
-import {
-  collection,
-  query,
-  where,
-  onSnapshot,
-  doc,
-  getDoc,
-  setDoc,
-} from 'firebase/firestore';
-import {
   ShieldCheck,
   LogOut,
   ArrowLeft,
@@ -53,7 +34,19 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { auth, db } from '../firebase';
+import {
+  auth,
+  signInWithEmailAndPassword,
+  signOut,
+  onAuthStateChanged,
+  setPersistence,
+  browserSessionPersistence,
+  sendPasswordResetEmail,
+  EmailAuthProvider,
+  reauthenticateWithCredential,
+  fetchMyProfile,
+  fetchSystemStatus,
+} from '../authClient';
 import { API_BASE_URL } from '../apiConfig';
 import ConfirmDialog from './ConfirmDialog';
 import FirstLoginPasswordModal from './FirstLoginPasswordModal';
@@ -214,7 +207,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     }
   }, [currentUser]);
 
-  // 1. Firebase Auth State Observer
+  // 1. Auth State Observer (JWT session)
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       // Skip observer race when handleSignIn is actively completing sign-in
@@ -254,20 +247,20 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
           let detectedRole = tokenResult.claims?.role;
           let profileData = {};
 
-          // Check firestore user profile doc
+          // Load the user profile from the API
           try {
-            const userDocSnap = await getDoc(doc(db, 'users', user.uid));
-            if (userDocSnap.exists()) {
-              profileData = userDocSnap.data();
+            const fetchedProfile = await fetchMyProfile(user);
+            if (fetchedProfile) {
+              profileData = fetchedProfile;
               if (!detectedRole && profileData.role) {
                 detectedRole = profileData.role;
               }
             }
           } catch (docErr) {
-            console.warn('Could not read user doc from Firestore:', docErr.message);
+            console.warn('Could not load user profile:', docErr.message);
           }
 
-          // Resolve role strictly from token claims and Firestore database profile
+          // Resolve role strictly from token claims and database profile
           if (detectedRole === 'SUPER_ADMIN' || profileData.role === 'SUPER_ADMIN') {
             detectedRole = 'SUPER_ADMIN';
           } else if (
@@ -286,12 +279,9 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
           if (resolvedRole !== 'SUPER_ADMIN') {
             let isMaintActive = false;
             try {
-              const maintSnap = await getDoc(doc(db, 'systemSettings', 'maintenance'));
-              if (maintSnap.exists()) {
-                const mData = maintSnap.data();
-                if (mData.systemActive === false || mData.maintenanceMode === true) {
-                  isMaintActive = true;
-                }
+              const mData = await fetchSystemStatus();
+              if (mData.systemActive === false || mData.maintenanceMode === true) {
+                isMaintActive = true;
               }
             } catch (mErr) {
               if (!systemActiveRef.current) isMaintActive = true;
@@ -397,7 +387,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     return () => window.removeEventListener('storage', handleStorageSync);
   }, [currentUser, userRole]);
 
-  // 1d. Real-Time Municipal System Maintenance State Observer (Heartbeat Polling + Firestore Push)
+  // 1d. Real-Time Municipal System Maintenance State Observer (Heartbeat Polling)
   useEffect(() => {
     const checkSystemStatus = async () => {
       try {
