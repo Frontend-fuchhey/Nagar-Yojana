@@ -422,30 +422,10 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
-    // Also attach Firestore onSnapshot for real-time push
-    const unsub = onSnapshot(
-      doc(db, 'systemSettings', 'maintenance'),
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
-          const isActive = data.systemActive !== undefined ? Boolean(data.systemActive) : !data.maintenanceMode;
-          setSystemActive(isActive);
-          localStorage.setItem('municipal_system_active', String(isActive));
-          if (!isActive && currentUser && userRole && userRole !== 'SUPER_ADMIN') {
-            evictNonSuperAdmin();
-          }
-        }
-      },
-      () => {
-        // fallback to polling
-      }
-    );
-
     return () => {
       clearInterval(intervalId);
       window.removeEventListener('focus', handleVisibilityOrFocus);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
-      unsub();
     };
   }, [currentUser, userRole]);
 
@@ -551,10 +531,10 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
           sent = true;
         }
       } catch (apiErr) {
-        console.warn('Backend reset password error, falling back to Firebase Auth client:', apiErr);
+        console.warn('Backend reset password error, falling back to public reset endpoint:', apiErr);
       }
 
-      // 2. Client-side Firebase Auth fallback
+      // 2. Fallback: public reset-request endpoint
       if (!sent) {
         await sendPasswordResetEmail(auth, targetEmail);
       }
@@ -754,7 +734,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     });
   };
 
-  // Super Admin: Permanently Delete User Account (Auth + Firestore + Lockouts)
+  // Super Admin: Permanently Delete User Account (Account + Lockouts)
   const executeDeleteUser = async (userObj) => {
     setActionDialogLoading(true);
     setDeletingUserUid(userObj.uid);
@@ -825,7 +805,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       title: 'Delete User Account?',
       subtitle: 'Biratnagar Metropolitan City · System Users Directory',
       message: `Are you sure you want to permanently delete ${userObj.fullName || userObj.email} (${userObj.email})?`,
-      detail: 'This will permanently delete the user from Firebase Authentication, the Firestore database, and any lockout records. This action cannot be undone.',
+      detail: 'This will permanently delete the user account, its sign-in access, and any lockout records from the database. This action cannot be undone.',
       confirmLabel: 'Delete Account',
       loadingLabel: 'Deleting...',
       onConfirm: () => executeDeleteUser(userObj),
@@ -854,7 +834,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     }
   };
 
-  // 2. Super Admin: Load Executives Directory (Firestore Listener + REST Fallback)
+  // 2. Super Admin: Load Executives Directory (REST + periodic refresh)
   const fetchExecutivesViaRest = async () => {
     try {
       if (!currentUser) return;
@@ -897,37 +877,17 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     fetchSystemUsers();
     fetchAdmins();
 
-    // Setup real-time listener on Firestore users collection
-    let unsubSnapshot = null;
-    try {
-      const q = query(collection(db, 'users'), where('role', '==', 'WARD_EXEC'));
-      unsubSnapshot = onSnapshot(
-        q,
-        (snapshot) => {
-          const list = [];
-          snapshot.forEach((doc) => {
-            list.push({ uid: doc.id, ...doc.data() });
-          });
-          list.sort((a, b) => (Number(a.wardNumber) || 0) - (Number(b.wardNumber) || 0));
-          setExecutives(list);
-          setDirectoryLoading(false);
-        },
-        (error) => {
-          console.warn('Firestore snapshot error for users:', error.message);
-          setDirectoryLoading(false);
-        }
-      );
-    } catch (err) {
-      console.warn('Could not establish Firestore snapshot:', err.message);
-      setDirectoryLoading(false);
-    }
+    // Keep the directory fresh with a periodic refresh
+    const directoryRefresh = setInterval(() => {
+      fetchExecutivesViaRest();
+    }, 15000);
 
     return () => {
-      if (unsubSnapshot) unsubSnapshot();
+      clearInterval(directoryRefresh);
     };
   }, [userRole, currentUser]);
 
-  // 3. Ward Executive: Load Projects and Grievances strictly for this ward from Firestore
+  // 3. Ward Executive: Load Projects and Grievances strictly for this ward from the API
   const loadWardWorkspaceData = async (wardNum) => {
     try {
       const targetWard = Number(wardNum);
