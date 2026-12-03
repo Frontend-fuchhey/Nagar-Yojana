@@ -5,6 +5,8 @@ import WardFilters from './components/WardFilters';
 import ProjectList from './components/ProjectList';
 import ReportIssueModal from './components/ReportIssueModal';
 import StaffPortal from './components/StaffPortal';
+import FirstLoginPasswordModal from './components/FirstLoginPasswordModal';
+import { confirmPasswordReset } from './authClient';
 import { getInitialLanguage } from './utils/translator';
 import { API_BASE_URL } from './apiConfig';
 
@@ -16,7 +18,7 @@ export default function App() {
     setLanguage(lang);
   };
 
-  // Projects state loaded strictly from backend/Firestore database
+  // Projects state loaded strictly from the backend database
   const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -68,6 +70,21 @@ export default function App() {
     }
     const newPath = url.pathname + (url.search ? url.search : '') + url.hash;
     window.history.replaceState({}, '', newPath);
+  };
+
+  const [resetToken, setResetToken] = useState(
+    () => new URLSearchParams(window.location.search).get('resetToken') || null
+  );
+
+  const handleResetPassword = async (newPassword) => {
+    await confirmPasswordReset(resetToken, newPassword);
+    setResetToken(null);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('resetToken');
+    url.searchParams.set('portal', 'staff');
+    window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    setActivePortal('staff');
+    window.alert('Your password has been updated. Please sign in with your new password.');
   };
 
   // Fetch projects from backend API with fallback
@@ -169,19 +186,35 @@ export default function App() {
     });
   }, [projects, activeWard, activeStatus, activeSector, searchQuery]);
 
+  // Emailed password-reset link (?resetToken=...)
+  const resetModal = resetToken ? (
+    <FirstLoginPasswordModal
+      open
+      userEmail="Password reset"
+      userRole="RESET"
+      notice="Choose a new password for your Nagar Yojana account. This reset link works once and expires after 1 hour."
+      onSubmitPassword={handleResetPassword}
+    />
+  ) : null;
+
   // If accessed with ?portal=staff | executive | contractor, render dedicated Portal
   if (activePortal) {
     return (
-      <StaffPortal
-        portalType={activePortal}
-        onPortalChange={handlePortalChange}
-        onReturnToPublic={handleReturnToPublic}
-        language={language}
-      />
+      <>
+        <StaffPortal
+          portalType={activePortal}
+          onPortalChange={handlePortalChange}
+          onReturnToPublic={handleReturnToPublic}
+          language={language}
+        />
+        {resetModal}
+      </>
     );
   }
 
   return (
+    <>
+    {resetModal}
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col selection:bg-emerald-100 selection:text-emerald-900 font-sans">
       {/* Top Sticky Header */}
       <Navbar
@@ -257,6 +290,7 @@ export default function App() {
         onClose={() => setSelectedProjectForReport(null)}
       />
     </div>
+    </>
   );
 }
 
