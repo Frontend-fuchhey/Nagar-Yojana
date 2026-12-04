@@ -1,24 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
-  signInWithEmailAndPassword,
-  signOut,
-  onAuthStateChanged,
-  setPersistence,
-  browserSessionPersistence,
-  sendPasswordResetEmail,
-  EmailAuthProvider,
-  reauthenticateWithCredential,
-} from 'firebase/auth';
-import {
-  collection,
-  query,
-  where,
-  onSnapshot,
-  doc,
-  getDoc,
-  setDoc,
-} from 'firebase/firestore';
-import {
   ShieldCheck,
   LogOut,
   ArrowLeft,
@@ -53,7 +34,19 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { auth, db } from '../firebase';
+import {
+  auth,
+  signInWithEmailAndPassword,
+  signOut,
+  onAuthStateChanged,
+  setPersistence,
+  browserSessionPersistence,
+  sendPasswordResetEmail,
+  EmailAuthProvider,
+  reauthenticateWithCredential,
+  fetchMyProfile,
+  fetchSystemStatus,
+} from '../authClient';
 import { API_BASE_URL } from '../apiConfig';
 import ConfirmDialog from './ConfirmDialog';
 import FirstLoginPasswordModal from './FirstLoginPasswordModal';
@@ -214,7 +207,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     }
   }, [currentUser]);
 
-  // 1. Firebase Auth State Observer
+  // 1. Auth State Observer (JWT session)
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       // Skip observer race when handleSignIn is actively completing sign-in
@@ -254,20 +247,20 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
           let detectedRole = tokenResult.claims?.role;
           let profileData = {};
 
-          // Check firestore user profile doc
+          // Load the user profile from the API
           try {
-            const userDocSnap = await getDoc(doc(db, 'users', user.uid));
-            if (userDocSnap.exists()) {
-              profileData = userDocSnap.data();
+            const fetchedProfile = await fetchMyProfile(user);
+            if (fetchedProfile) {
+              profileData = fetchedProfile;
               if (!detectedRole && profileData.role) {
                 detectedRole = profileData.role;
               }
             }
           } catch (docErr) {
-            console.warn('Could not read user doc from Firestore:', docErr.message);
+            console.warn('Could not load user profile:', docErr.message);
           }
 
-          // Resolve role strictly from token claims and Firestore database profile
+          // Resolve role strictly from token claims and database profile
           if (detectedRole === 'SUPER_ADMIN' || profileData.role === 'SUPER_ADMIN') {
             detectedRole = 'SUPER_ADMIN';
           } else if (
@@ -286,12 +279,9 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
           if (resolvedRole !== 'SUPER_ADMIN') {
             let isMaintActive = false;
             try {
-              const maintSnap = await getDoc(doc(db, 'systemSettings', 'maintenance'));
-              if (maintSnap.exists()) {
-                const mData = maintSnap.data();
-                if (mData.systemActive === false || mData.maintenanceMode === true) {
-                  isMaintActive = true;
-                }
+              const mData = await fetchSystemStatus();
+              if (mData.systemActive === false || mData.maintenanceMode === true) {
+                isMaintActive = true;
               }
             } catch (mErr) {
               if (!systemActiveRef.current) isMaintActive = true;
@@ -397,7 +387,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     return () => window.removeEventListener('storage', handleStorageSync);
   }, [currentUser, userRole]);
 
-  // 1d. Real-Time Municipal System Maintenance State Observer (Heartbeat Polling + Firestore Push)
+  // 1d. Real-Time Municipal System Maintenance State Observer (Heartbeat Polling)
   useEffect(() => {
     const checkSystemStatus = async () => {
       try {
@@ -432,30 +422,10 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
-    // Also attach Firestore onSnapshot for real-time push
-    const unsub = onSnapshot(
-      doc(db, 'systemSettings', 'maintenance'),
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
-          const isActive = data.systemActive !== undefined ? Boolean(data.systemActive) : !data.maintenanceMode;
-          setSystemActive(isActive);
-          localStorage.setItem('municipal_system_active', String(isActive));
-          if (!isActive && currentUser && userRole && userRole !== 'SUPER_ADMIN') {
-            evictNonSuperAdmin();
-          }
-        }
-      },
-      () => {
-        // fallback to polling
-      }
-    );
-
     return () => {
       clearInterval(intervalId);
       window.removeEventListener('focus', handleVisibilityOrFocus);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
-      unsub();
     };
   }, [currentUser, userRole]);
 
@@ -561,10 +531,10 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
           sent = true;
         }
       } catch (apiErr) {
-        console.warn('Backend reset password error, falling back to Firebase Auth client:', apiErr);
+        console.warn('Backend reset password error, falling back to public reset endpoint:', apiErr);
       }
 
-      // 2. Client-side Firebase Auth fallback
+      // 2. Fallback: public reset-request endpoint
       if (!sent) {
         await sendPasswordResetEmail(auth, targetEmail);
       }
@@ -764,7 +734,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     });
   };
 
-  // Super Admin: Permanently Delete User Account (Auth + Firestore + Lockouts)
+  // Super Admin: Permanently Delete User Account (Account + Lockouts)
   const executeDeleteUser = async (userObj) => {
     setActionDialogLoading(true);
     setDeletingUserUid(userObj.uid);
@@ -835,7 +805,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       title: 'Delete User Account?',
       subtitle: 'Biratnagar Metropolitan City · System Users Directory',
       message: `Are you sure you want to permanently delete ${userObj.fullName || userObj.email} (${userObj.email})?`,
-      detail: 'This will permanently delete the user from Firebase Authentication, the Firestore database, and any lockout records. This action cannot be undone.',
+      detail: 'This will permanently delete the user account, its sign-in access, and any lockout records from the database. This action cannot be undone.',
       confirmLabel: 'Delete Account',
       loadingLabel: 'Deleting...',
       onConfirm: () => executeDeleteUser(userObj),
@@ -864,7 +834,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     }
   };
 
-  // 2. Super Admin: Load Executives Directory (Firestore Listener + REST Fallback)
+  // 2. Super Admin: Load Executives Directory (REST + periodic refresh)
   const fetchExecutivesViaRest = async () => {
     try {
       if (!currentUser) return;
@@ -907,37 +877,17 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     fetchSystemUsers();
     fetchAdmins();
 
-    // Setup real-time listener on Firestore users collection
-    let unsubSnapshot = null;
-    try {
-      const q = query(collection(db, 'users'), where('role', '==', 'WARD_EXEC'));
-      unsubSnapshot = onSnapshot(
-        q,
-        (snapshot) => {
-          const list = [];
-          snapshot.forEach((doc) => {
-            list.push({ uid: doc.id, ...doc.data() });
-          });
-          list.sort((a, b) => (Number(a.wardNumber) || 0) - (Number(b.wardNumber) || 0));
-          setExecutives(list);
-          setDirectoryLoading(false);
-        },
-        (error) => {
-          console.warn('Firestore snapshot error for users:', error.message);
-          setDirectoryLoading(false);
-        }
-      );
-    } catch (err) {
-      console.warn('Could not establish Firestore snapshot:', err.message);
-      setDirectoryLoading(false);
-    }
+    // Keep the directory fresh with a periodic refresh
+    const directoryRefresh = setInterval(() => {
+      fetchExecutivesViaRest();
+    }, 15000);
 
     return () => {
-      if (unsubSnapshot) unsubSnapshot();
+      clearInterval(directoryRefresh);
     };
   }, [userRole, currentUser]);
 
-  // 3. Ward Executive: Load Projects and Grievances strictly for this ward from Firestore
+  // 3. Ward Executive: Load Projects and Grievances strictly for this ward from the API
   const loadWardWorkspaceData = async (wardNum) => {
     try {
       const targetWard = Number(wardNum);
@@ -1236,7 +1186,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
         console.warn('Lockout status check unavailable:', statusErr.message);
       }
 
-      // 2. Mark session active BEFORE Firebase sign-in so onAuthStateChanged never signs out the fresh session
+      // 2. Mark session active BEFORE sign-in so onAuthStateChanged never signs out the fresh session
       isSigningInRef.current = true;
       sessionStorage.setItem('staff_session_active', '1');
       localStorage.setItem('staff_last_active', String(Date.now()));
@@ -1248,14 +1198,14 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
         .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '');
       const cred = await signInWithEmailAndPassword(auth, email, cleanPassword);
 
-      // Resolve role immediately from token claims & Firestore profile
+      // Resolve role immediately from token claims & database profile
       const tokenResult = await cred.user.getIdTokenResult(true);
       let detectedRole = tokenResult.claims?.role;
       let profileData = {};
       try {
-        const userDocSnap = await getDoc(doc(db, 'users', cred.user.uid));
-        if (userDocSnap.exists()) {
-          profileData = userDocSnap.data();
+        const fetchedProfile = cred.user.profile || (await fetchMyProfile(cred.user));
+        if (fetchedProfile) {
+          profileData = fetchedProfile;
           if (!detectedRole && profileData.role) {
             detectedRole = profileData.role;
           }
@@ -1281,11 +1231,8 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       // 2b. Check if system maintenance break is active (freezes all except SUPER_ADMIN)
       let isSystemPaused = !systemActiveRef.current;
       try {
-        const maintSnap = await getDoc(doc(db, 'systemSettings', 'maintenance'));
-        if (maintSnap.exists()) {
-          const mData = maintSnap.data();
-          isSystemPaused = mData.systemActive === false || mData.maintenanceMode === true;
-        }
+        const mData = await fetchSystemStatus();
+        isSystemPaused = mData.systemActive === false || mData.maintenanceMode === true;
       } catch (e) {}
 
       if (isSystemPaused && resolvedRole !== 'SUPER_ADMIN') {
@@ -1357,12 +1304,17 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
         err.code === 'auth/wrong-password' ||
         err.code === 'auth/user-not-found';
 
-      if (err.code === 'auth/operation-not-allowed') {
-        msg = 'Email/Password sign-in is disabled in Firebase Console. Please enable Email/Password under Authentication → Sign-in method in the Firebase Console.';
+      if (err.code === 'auth/account-locked' && err.lockStatus?.lockedUntil) {
+        setLockInfo({ email: emailKey, until: err.lockStatus.lockedUntil });
+        msg = lockMessage(err.lockStatus.lockedUntil);
+      } else if (err.code === 'auth/user-disabled') {
+        msg = 'This account has been deactivated. Please contact the Super Admin.';
+      } else if (err.code === 'auth/network-request-failed') {
+        msg = 'Could not reach the municipal server. Please check your connection and try again.';
       } else if (wrongCredentials) {
         msg = 'Incorrect email or password.';
         try {
-          const status = await callAuthApi('record-failure', { email: emailKey });
+          const status = err.lockStatus || (await callAuthApi('lockout-status', { email: emailKey }));
           if (status.locked) {
             setLockInfo({ email: emailKey, until: status.lockedUntil });
             msg = lockMessage(status.lockedUntil);
@@ -1404,7 +1356,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       throw new Error(data.error || 'Failed to update password.');
     }
 
-    // Re-authenticate silently with the new password so the active Firebase session stays valid
+    // Re-authenticate silently with the new password so the active session stays valid
     isSigningInRef.current = true;
     try {
       await setPersistence(auth, browserSessionPersistence);
@@ -1419,7 +1371,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     setUserProfile((prev) => (prev ? { ...prev, mustChangePassword: false } : prev));
   };
 
-  // Handler: Profile Password Change (Requires verifying current password against Firebase Auth first)
+  // Handler: Profile Password Change (Requires verifying current password against the server first)
   const handleChangeProfilePassword = async (currentPassword, newPassword) => {
     if (!currentUser || !currentUser.email) {
       throw new Error('Session expired. Please sign in again.');
@@ -1432,7 +1384,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       .trim()
       .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '');
 
-    // 1. Verify old/current password directly against Firebase Auth (never stored in frontend)
+    // 1. Verify old/current password directly against the server (never stored in frontend)
     try {
       const credential = EmailAuthProvider.credential(currentUser.email, cleanCurrent);
       await reauthenticateWithCredential(currentUser, credential);
@@ -1504,7 +1456,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     setSystemToggling(true);
     setActionFeedback(null);
     try {
-      // 1. Primary Authority: Backend REST API using Firebase Admin SDK (avoids client-side permission issues)
+      // 1. Primary Authority: Backend REST API
       const token = currentUser ? await currentUser.getIdToken() : '';
       const res = await fetch(`${API_BASE}/api/admin/toggle-system-status`, {
         method: 'POST',
@@ -1518,23 +1470,6 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data.error || 'Failed to update system status on backend.');
-      }
-
-      // 2. Secondary: Best-effort local client Firestore sync
-      try {
-        await setDoc(
-          doc(db, 'systemSettings', 'maintenance'),
-          {
-            systemActive: nextState,
-            maintenanceMode: !nextState,
-            updatedAt: new Date().toISOString(),
-            updatedBy: currentUser?.email || 'SUPER_ADMIN',
-          },
-          { merge: true }
-        );
-      } catch (clientErr) {
-        // Backend Admin SDK already wrote to Firestore and triggers onSnapshot across all clients
-        console.warn('Client Firestore direct write skipped (backend Admin SDK updated Firestore successfully):', clientErr.message);
       }
 
       setSystemActive(nextState);
@@ -1787,7 +1722,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     return `CON-${ward}-${sameWard.length + 1}`;
   }, [userProfile?.wardNumber, wardContractors]);
 
-  // Helper: Compress and convert uploaded project photo into a compact JPEG data URL for Firestore
+  // Helper: Compress and convert uploaded project photo into a compact JPEG data URL for the database
   const handleProjectImageSelect = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -2869,7 +2804,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                   <p className="text-[11px] text-[#156947]">
                     {provisionSuccess.emailSent
                       ? `Credentials and temporary password dispatched to ${provisionSuccess.email}`
-                      : `Created user ${provisionSuccess.email} in Firebase Auth system.`}
+                      : `Created user ${provisionSuccess.email} in the municipal account system.`}
                   </p>
                 </div>
               )}
@@ -3396,7 +3331,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
                       <p className="text-[11px] text-[#156947]">
                         {adminProvisionSuccess.emailSent
                           ? `Official credentials email dispatched to ${adminProvisionSuccess.email}.`
-                          : `Account created in Firebase Auth system.`}
+                          : `Account created in the municipal account system.`}
                       </p>
                     </div>
                   )}

@@ -19,6 +19,7 @@ export default function FirstLoginPasswordModal({
   userEmail,
   userRole,
   onSubmitPassword,
+  notice,
 }) {
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -115,7 +116,8 @@ export default function FirstLoginPasswordModal({
         <div className="p-3.5 rounded-[12px] bg-[#f5f9ff] border border-[#dbeafe] text-xs text-[#1e3a5f] leading-relaxed flex items-start gap-2.5 mb-5">
           <ShieldCheck className="w-4 h-4 text-[#0066cc] flex-shrink-0 mt-0.5" />
           <span>
-            You signed in using a temporary password. For your account security, please set a personal password before accessing the portal.
+            {notice ||
+              'You signed in using a temporary password. For your account security, please set a personal password before accessing the portal.'}
           </span>
         </div>
 
