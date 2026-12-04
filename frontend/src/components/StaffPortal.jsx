@@ -570,10 +570,11 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
   };
 
   // Super Admin: Load Admins Directory
-  const fetchAdmins = async () => {
+  const fetchAdmins = async (options) => {
+    const silent = options?.silent === true;
     try {
       if (!currentUser) return;
-      setAdminsLoading(true);
+      if (!silent) setAdminsLoading(true);
       const token = await currentUser.getIdToken();
       const res = await fetch(`${API_BASE}/api/admin/admins`, {
         headers: { Authorization: `Bearer ${token}` },
@@ -587,7 +588,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     } catch (err) {
       console.warn('API admins fetch fallback:', err.message);
     } finally {
-      setAdminsLoading(false);
+      if (!silent) setAdminsLoading(false);
     }
   };
 
@@ -813,10 +814,11 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
   };
 
   // Super Admin: Load All System Users Directory
-  const fetchSystemUsers = async () => {
+  const fetchSystemUsers = async (options) => {
+    const silent = options?.silent === true;
     try {
       if (!currentUser) return;
-      setUsersLoading(true);
+      if (!silent) setUsersLoading(true);
       const token = await currentUser.getIdToken();
       const res = await fetch(`${API_BASE}/api/admin/users`, {
         headers: { Authorization: `Bearer ${token}` },
@@ -830,7 +832,7 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     } catch (err) {
       console.warn('API users fetch fallback:', err.message);
     } finally {
-      setUsersLoading(false);
+      if (!silent) setUsersLoading(false);
     }
   };
 
@@ -850,6 +852,8 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
       }
     } catch (err) {
       console.warn('API ward-execs fetch fallback:', err.message);
+    } finally {
+      setDirectoryLoading(false);
     }
   };
 
@@ -877,14 +881,39 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
     fetchSystemUsers();
     fetchAdmins();
 
-    // Keep the directory fresh with a periodic refresh
-    const directoryRefresh = setInterval(() => {
-      fetchExecutivesViaRest();
-    }, 15000);
+    // Keep executives, users and admins live: new accounts, first logins,
+    // last sign-in times and status changes appear without a page reload.
+    let refreshing = false;
+    const refreshDirectories = async () => {
+      if (refreshing || document.visibilityState !== 'visible') return;
+      refreshing = true;
+      try {
+        await Promise.all([
+          fetchExecutivesViaRest(),
+          fetchSystemUsers({ silent: true }),
+          fetchAdmins({ silent: true }),
+          fetchLockouts(),
+        ]);
+      } finally {
+        refreshing = false;
+      }
+    };
+
+    const directoryRefresh = setInterval(refreshDirectories, 5000);
+
+    // Refresh immediately when the Super Admin returns to this tab
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') refreshDirectories();
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
     return () => {
       clearInterval(directoryRefresh);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userRole, currentUser]);
 
   // 3. Ward Executive: Load Projects and Grievances strictly for this ward from the API
@@ -1016,9 +1045,8 @@ export default function StaffPortal({ portalType = 'staff', onPortalChange, onRe
 
   useEffect(() => {
     if (userRole !== 'SUPER_ADMIN' || !currentUser) return;
+    // Initial load; later refreshes come from the shared directory refresh loop
     fetchLockouts();
-    const interval = setInterval(fetchLockouts, 30000);
-    return () => clearInterval(interval);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userRole, currentUser]);
 
